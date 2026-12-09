@@ -2,10 +2,14 @@ package dev.anywhere.app.ui.dispatch
 
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.BorderStroke
@@ -52,7 +56,6 @@ import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.DoneAll
-import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.PushPin
 import androidx.compose.material.icons.rounded.Refresh
@@ -79,6 +82,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.key
@@ -144,7 +148,7 @@ fun DispatchScreen(
     val c = LocalAnywhereColors.current
     val scope = rememberCoroutineScope()
 
-    var rosterOpen by remember { mutableStateOf(false) }
+    var agentsRailOpen by remember { mutableStateOf(false) }
     var mentionOpen by remember { mutableStateOf(false) }
     var activeFocusSheet by remember { mutableStateOf<FocusTab?>(null) }
     var draftText by remember { mutableStateOf("") }
@@ -304,38 +308,27 @@ fun DispatchScreen(
             .background(c.background)
             .imePadding(),
     ) {
-        // 1. Minimalist Obsidian × Telegram Header
+        // 1. Minimalist Obsidian × Telegram Header (clean title + right collapsible Agent Avatar Stack pill)
         Row(
             modifier = Modifier
                 .fillMaxWidth()
                 .background(c.background)
                 .padding(start = 16.dp, end = 12.dp, top = 10.dp, bottom = if (members.isNotEmpty()) 6.dp else 10.dp),
             verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             Column(
                 modifier = Modifier
                     .weight(1f)
-                    .clip(RoundedCornerShape(8.dp))
-                    .clickable { if (members.isNotEmpty()) rosterOpen = !rosterOpen }
                     .padding(horizontal = 2.dp, vertical = 2.dp),
             ) {
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                    Text(
-                        text = "此刻",
-                        color = c.foreground,
-                        fontSize = 21.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        letterSpacing = (-0.3).sp,
-                    )
-                    if (members.isNotEmpty()) {
-                        Icon(
-                            imageVector = if (rosterOpen) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
-                            contentDescription = null,
-                            tint = c.dim,
-                            modifier = Modifier.size(16.dp),
-                        )
-                    }
-                }
+                Text(
+                    text = "此刻",
+                    color = c.foreground,
+                    fontSize = 21.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    letterSpacing = (-0.3).sp,
+                )
                 Spacer(Modifier.height(1.dp))
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
                     if (members.isNotEmpty()) {
@@ -354,6 +347,14 @@ fun DispatchScreen(
                         overflow = TextOverflow.Ellipsis,
                     )
                 }
+            }
+
+            if (railMembers.isNotEmpty()) {
+                AgentStackTogglePill(
+                    members = railMembers,
+                    expanded = agentsRailOpen,
+                    onClick = { agentsRailOpen = !agentsRailOpen },
+                )
             }
 
             if (state.messages.isNotEmpty()) {
@@ -417,8 +418,16 @@ fun DispatchScreen(
             }
         }
 
-        // 1c. Live Agent Avatar Rail — Telegram/iOS presence row (1-tap @select, 2nd tap or long-press opens terminal)
-        AnimatedVisibility(visible = railMembers.isNotEmpty() && showFloatingDockClearance && !rosterOpen) {
+        // 1c. Collapsible Live Agent Avatar Rail (default collapsed; 1-tap header avatar stack expands/retracts smoothly)
+        AnimatedVisibility(
+            visible = agentsRailOpen && railMembers.isNotEmpty() && showFloatingDockClearance,
+            enter = expandVertically(
+                animationSpec = spring(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = 500f),
+            ) + fadeIn(tween(130)),
+            exit = shrinkVertically(
+                animationSpec = spring(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = 520f),
+            ) + fadeOut(tween(95)),
+        ) {
             AgentPresenceRail(
                 members = railMembers,
                 selectedKey = selectedTarget?.globalKey,
@@ -435,35 +444,6 @@ fun DispatchScreen(
         }
         HorizontalDivider(thickness = 0.6.dp, color = c.border)
 
-        // Collapsible Telegram Member Roster Sheet
-        AnimatedVisibility(visible = rosterOpen && members.isNotEmpty()) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .heightIn(max = 230.dp)
-                    .background(c.background)
-                    .padding(horizontal = 10.dp, vertical = 6.dp),
-            ) {
-                LazyColumn(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                    itemsIndexed(members, key = { _, m -> m.globalKey }) { _, m ->
-                        MemberRosterRow(
-                            member = m,
-                            cutoutColor = c.background,
-                            onMention = {
-                                onSelectDispatchTarget(m.globalKey)
-                                rosterOpen = false
-                            },
-                            onOpenTerminal = {
-                                rosterOpen = false
-                                onOpenTerminal(m.globalKey)
-                            },
-                        )
-                    }
-                }
-                HorizontalDivider(modifier = Modifier.padding(top = 6.dp), thickness = 0.8.dp, color = c.border)
-            }
-        }
-
         // 2. Recessed Obsidian Chat Canvas + Floating Scroll-to-Bottom FAB
         Box(
             modifier = Modifier
@@ -475,6 +455,7 @@ fun DispatchScreen(
                 DispatchEmptyCanvas(
                     hasHosts = state.hosts.isNotEmpty(),
                     hasOnlineMembers = railMembers.isNotEmpty(),
+                    railExpanded = agentsRailOpen,
                     onOpenAddHost = onOpenAddHost,
                 )
             } else {
@@ -1343,6 +1324,62 @@ private fun AgentSpeechBubble(
     }
 }
 
+/**
+ * Compact Apple-style header capsule showing up to 3 overlapping live Agent avatars + count + rotating chevron.
+ * Acts as the single unified trigger to unfold or tuck away the horizontal [AgentPresenceRail].
+ */
+@Composable
+private fun AgentStackTogglePill(
+    members: List<UnifiedTerminal>,
+    expanded: Boolean,
+    onClick: () -> Unit,
+) {
+    val c = LocalAnywhereColors.current
+    val previewPairs = remember(members) {
+        members.take(3).map { it.record.programName to it.globalKey }
+    }
+    val chevronRotation by animateFloatAsState(
+        targetValue = if (expanded) 180f else 0f,
+        animationSpec = spring(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = 500f),
+        label = "agent-rail-chevron",
+    )
+    val pillBg = if (expanded) c.accent.copy(alpha = if (c.isDark) 0.14f else 0.10f) else c.surface
+    val pillBorder = if (expanded) c.accent.copy(alpha = 0.34f) else c.border
+
+    Row(
+        modifier = Modifier
+            .height(34.dp)
+            .clip(CircleShape)
+            .background(pillBg)
+            .border(0.75.dp, pillBorder, CircleShape)
+            .clickable { onClick() }
+            .padding(start = 6.dp, end = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(5.dp),
+    ) {
+        AgentAvatarCluster(
+            items = previewPairs,
+            avatarSize = 22.dp,
+            cutoutColor = if (expanded) mixColor(c.background, c.accent, if (c.isDark) 0.14f else 0.10f) else c.surface,
+        )
+        Text(
+            text = members.size.toString(),
+            color = if (expanded) c.accent else c.muted,
+            fontSize = 11.5.sp,
+            fontFamily = FontFamily.Monospace,
+            fontWeight = FontWeight.Medium,
+        )
+        Icon(
+            imageVector = Icons.Rounded.ExpandMore,
+            contentDescription = if (expanded) "收起 Agent 头像栏" else "展开 Agent 头像栏",
+            tint = if (expanded) c.accent else c.dim,
+            modifier = Modifier
+                .size(15.dp)
+                .graphicsLayer { rotationZ = chevronRotation },
+        )
+    }
+}
+
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun AgentPresenceRail(
@@ -1458,6 +1495,7 @@ private fun MemberRosterRow(
 private fun DispatchEmptyCanvas(
     hasHosts: Boolean,
     hasOnlineMembers: Boolean,
+    railExpanded: Boolean,
     onOpenAddHost: () -> Unit,
 ) {
     val c = LocalAnywhereColors.current
@@ -1484,7 +1522,8 @@ private fun DispatchEmptyCanvas(
         Text(
             text = when {
                 !hasHosts -> "直连任意 SSH 节点，零服务端侵入"
-                hasOnlineMembers -> "轻点上方头像即可 @ 唤起，进展与求助会自然浮现"
+                hasOnlineMembers && railExpanded -> "轻点上方头像即可 @ 唤起，进展与求助会自然浮现"
+                hasOnlineMembers -> "轻点右上头像组或左下角 @ 唤起，进展与求助会自然浮现"
                 else -> "进展与求助会自然浮现，随时 @ 唤起"
             },
             color = c.dim,
