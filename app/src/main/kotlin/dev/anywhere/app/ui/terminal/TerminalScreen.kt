@@ -7,11 +7,15 @@ import android.graphics.Paint
 import android.graphics.Typeface
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.exponentialDecay
 import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -44,11 +48,16 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowLeft
+import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.automirrored.rounded.KeyboardReturn
 import androidx.compose.material.icons.automirrored.rounded.Send
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DeleteForever
 import androidx.compose.material.icons.rounded.Keyboard
+import androidx.compose.material.icons.rounded.KeyboardArrowDown
+import androidx.compose.material.icons.rounded.KeyboardArrowUp
 import androidx.compose.material.icons.rounded.KeyboardHide
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.StopCircle
@@ -73,9 +82,11 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.SolidColor
@@ -84,6 +95,7 @@ import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
 import androidx.compose.ui.graphics.nativeCanvas
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChanged
@@ -101,6 +113,7 @@ import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Popup
+import androidx.compose.ui.window.PopupProperties
 import androidx.core.content.res.ResourcesCompat
 import dev.anywhere.app.R
 import dev.anywhere.app.data.ActiveTerminalUi
@@ -115,7 +128,6 @@ import kotlinx.coroutines.launch
 import kotlin.math.abs
 import kotlin.math.ceil
 import kotlin.math.floor
-import kotlin.math.hypot
 import kotlin.math.roundToInt
 
 private class FontFamilyCache(
@@ -176,6 +188,7 @@ fun TerminalScreen(
 
     var inputText by remember { mutableStateOf("") }
     var inputDockVisible by remember { mutableStateOf(true) }
+    var dpadOpen by remember { mutableStateOf(false) }
     var menuExpanded by remember { mutableStateOf(false) }
     var confirmKillOpen by remember { mutableStateOf(false) }
     var canvasSize by remember { mutableStateOf(IntSize.Zero) }
@@ -473,6 +486,7 @@ fun TerminalScreen(
                     val decay = exponentialDecay<Float>(frictionMultiplier = 2.2f)
                     awaitEachGesture {
                         val firstDown = awaitFirstDown(requireUnconsumed = false)
+                        if (dpadOpen) dpadOpen = false
                         val downTime = System.currentTimeMillis()
                         val downPos = firstDown.position
                         var moved = false
@@ -836,12 +850,14 @@ fun TerminalScreen(
 
         // 3. Minimal Everyday Shortcut Bar + Spacious Hero Multi-Line Input Composer
         AnimatedVisibility(visible = inputDockVisible) {
-            fun fireSpecial(key: SpecialKey) {
+            fun fireSpecial(key: SpecialKey, closeDpad: Boolean = true) {
+                if (closeDpad && dpadOpen) dpadOpen = false
                 scope.launch { scrollFromBottomPx.snapTo(0f) }
                 onSendSpecialKey(key)
             }
 
             fun submitHeroInput() {
+                if (dpadOpen) dpadOpen = false
                 val payload = inputText
                 inputText = ""
                 scope.launch {
@@ -861,7 +877,7 @@ fun TerminalScreen(
             ) {
                 HorizontalDivider(thickness = 0.6.dp, color = c.border)
 
-                // Minimalist 4-control everyday bar: Esc | [Tab · ⇧Tab] | ^C  <-->  Single Unified 4-Way D-Pad
+                // Minimalist 4-control everyday bar: Esc | [Tab · ⇧Tab] | ^C  <-->  Tap-to-Open 4-Way D-Pad
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -876,8 +892,11 @@ fun TerminalScreen(
                     )
                     ExtraKeyCap("^C", danger = true) { fireSpecial(SpecialKey.CTRL_C) }
                     Spacer(Modifier.weight(1f))
-                    DirectionalTrackpadKey(
-                        onDirection = { dir -> fireSpecial(dir) },
+                    DirectionalPadPopoverKey(
+                        expanded = dpadOpen,
+                        onToggle = { dpadOpen = !dpadOpen },
+                        onDismiss = { dpadOpen = false },
+                        onDirection = { dir -> fireSpecial(dir, closeDpad = false) },
                     )
                 }
 
@@ -914,7 +933,10 @@ fun TerminalScreen(
                         }
                         BasicTextField(
                             value = inputText,
-                            onValueChange = { inputText = it },
+                            onValueChange = {
+                                if (dpadOpen) dpadOpen = false
+                                inputText = it
+                            },
                             singleLine = false,
                             maxLines = 5,
                             textStyle = TextStyle(
@@ -1118,233 +1140,266 @@ private fun PairedTabKeyCap(
 }
 
 /**
- * Single unified 4-way directional pad aggregating ↑ ↓ ← → into ONE compact tactile keycap:
- * - Tap any edge/quadrant (top / bottom / left / right) for instant single-step arrow input
- * - Press & slide/flick in any direction (with continuous scrub & hold auto-repeat)
- * - Displays a crisp floating glass direction badge above the thumb while active
+ * Single compact 4-way trigger button that pops open an Apple Liquid Glass cross D-Pad
+ * directly above it (non-focusable so the soft keyboard never collapses):
+ * - Tap the keycap once -> displays four large, unmistakable ↑ ↓ ← → buttons
+ * - Supports rapid multi-taps AND hold-to-repeat on each arrow button
+ * - Dismisses via center `×`, re-tapping the trigger, typing, or touching the terminal canvas
  */
 @Composable
-private fun DirectionalTrackpadKey(
+private fun DirectionalPadPopoverKey(
+    expanded: Boolean,
+    onToggle: () -> Unit,
+    onDismiss: () -> Unit,
     onDirection: (SpecialKey) -> Unit,
 ) {
     val c = LocalAnywhereColors.current
     val density = LocalDensity.current
     val haptic = LocalHapticFeedback.current
-    val scope = rememberCoroutineScope()
+    val popupOffsetY = with(density) { (-162).dp.toPx().roundToInt() }
 
-    var activeDir by remember { mutableStateOf<SpecialKey?>(null) }
-    var flashJob by remember { mutableStateOf<Job?>(null) }
-
-    val dragThresholdPx = with(density) { 10.dp.toPx() }
-    val stepStridePx = with(density) { 22.dp.toPx() }
-    val popupOffsetY = with(density) { (-46).dp.toPx().roundToInt() }
-
-    fun emitDir(dir: SpecialKey) {
-        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-        onDirection(dir)
+    val glassFill = remember(c.isDark) {
+        if (c.isDark) {
+            Brush.verticalGradient(listOf(Color(0xF5252B36), Color(0xF8151921)))
+        } else {
+            Brush.verticalGradient(listOf(Color(0xFCFFFFFF), Color(0xF6F1EDE6)))
+        }
     }
+    val glassRim = remember(c.isDark) {
+        if (c.isDark) {
+            Brush.verticalGradient(listOf(Color.White.copy(alpha = 0.24f), Color.White.copy(alpha = 0.05f)))
+        } else {
+            Brush.verticalGradient(listOf(Color.White, Color.Black.copy(alpha = 0.11f)))
+        }
+    }
+
+    Box {
+        // Compact 4-way trigger keycap on the minimal shortcut row
+        Box(
+            modifier = Modifier
+                .width(56.dp)
+                .height(31.dp)
+                .clip(RoundedCornerShape(9.dp))
+                .background(if (expanded) c.accent.copy(alpha = 0.16f) else c.surface)
+                .border(
+                    width = 0.8.dp,
+                    color = if (expanded) c.accent.copy(alpha = 0.65f) else c.border,
+                    shape = RoundedCornerShape(9.dp),
+                )
+                .clickable {
+                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    onToggle()
+                },
+            contentAlignment = Alignment.Center,
+        ) {
+            val ink = if (expanded) c.accent else c.muted.copy(alpha = 0.86f)
+            val centerDot = if (expanded) c.accent.copy(alpha = 0.7f) else c.dim.copy(alpha = 0.45f)
+
+            Canvas(modifier = Modifier.fillMaxSize()) {
+                val cx = size.width * 0.5f
+                val cy = size.height * 0.5f
+                val sw = 1.55.dp.toPx()
+                val arm = 3.1.dp.toPx()
+                val stroke = Stroke(width = sw, cap = StrokeCap.Round, join = StrokeJoin.Round)
+
+                drawCircle(color = centerDot, radius = 1.5.dp.toPx(), center = Offset(cx, cy))
+
+                val upY = cy - 7.8.dp.toPx()
+                drawPath(
+                    path = Path().apply {
+                        moveTo(cx - arm, upY + arm * 0.72f)
+                        lineTo(cx, upY)
+                        lineTo(cx + arm, upY + arm * 0.72f)
+                    },
+                    color = ink,
+                    style = stroke,
+                )
+
+                val downY = cy + 7.8.dp.toPx()
+                drawPath(
+                    path = Path().apply {
+                        moveTo(cx - arm, downY - arm * 0.72f)
+                        lineTo(cx, downY)
+                        lineTo(cx + arm, downY - arm * 0.72f)
+                    },
+                    color = ink,
+                    style = stroke,
+                )
+
+                val leftX = cx - 14.dp.toPx()
+                drawPath(
+                    path = Path().apply {
+                        moveTo(leftX + arm * 0.72f, cy - arm)
+                        lineTo(leftX, cy)
+                        lineTo(leftX + arm * 0.72f, cy + arm)
+                    },
+                    color = ink,
+                    style = stroke,
+                )
+
+                val rightX = cx + 14.dp.toPx()
+                drawPath(
+                    path = Path().apply {
+                        moveTo(rightX - arm * 0.72f, cy - arm)
+                        lineTo(rightX, cy)
+                        lineTo(rightX - arm * 0.72f, cy + arm)
+                    },
+                    color = ink,
+                    style = stroke,
+                )
+            }
+        }
+
+        // Apple Liquid Glass 4-Way Cross D-Pad Popover (focusable = false -> keeps IME open!)
+        if (expanded) {
+            Popup(
+                alignment = Alignment.TopEnd,
+                offset = IntOffset(0, popupOffsetY),
+                onDismissRequest = onDismiss,
+                properties = PopupProperties(focusable = false),
+            ) {
+                AnimatedVisibility(
+                    visible = true,
+                    enter = fadeIn(tween(110)) + scaleIn(spring(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = 560f), initialScale = 0.90f),
+                    exit = fadeOut(tween(80)) + scaleOut(tween(80), targetScale = 0.92f),
+                ) {
+                    val shape = RoundedCornerShape(22.dp)
+                    Column(
+                        modifier = Modifier
+                            .shadow(
+                                elevation = 18.dp,
+                                shape = shape,
+                                ambientColor = Color.Black.copy(alpha = if (c.isDark) 0.72f else 0.16f),
+                                spotColor = Color.Black.copy(alpha = if (c.isDark) 0.85f else 0.22f),
+                            )
+                            .clip(shape)
+                            .background(glassFill)
+                            .border(0.9.dp, glassRim, shape)
+                            .padding(9.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        // Top: UP
+                        DpadArrowButton(
+                            icon = Icons.Rounded.KeyboardArrowUp,
+                            description = "上",
+                            onTrigger = { onDirection(SpecialKey.UP) },
+                        )
+
+                        // Middle: LEFT · CLOSE · RIGHT
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            DpadArrowButton(
+                                icon = Icons.AutoMirrored.Rounded.KeyboardArrowLeft,
+                                description = "左",
+                                onTrigger = { onDirection(SpecialKey.LEFT) },
+                            )
+                            Box(
+                                modifier = Modifier
+                                    .size(38.dp)
+                                    .clip(CircleShape)
+                                    .background(c.foreground.copy(alpha = if (c.isDark) 0.06f else 0.05f))
+                                    .clickable {
+                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        onDismiss()
+                                    },
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Close,
+                                    contentDescription = "收起方向键",
+                                    tint = c.dim,
+                                    modifier = Modifier.size(16.dp),
+                                )
+                            }
+                            DpadArrowButton(
+                                icon = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+                                description = "右",
+                                onTrigger = { onDirection(SpecialKey.RIGHT) },
+                            )
+                        }
+
+                        // Bottom: DOWN
+                        DpadArrowButton(
+                            icon = Icons.Rounded.KeyboardArrowDown,
+                            description = "下",
+                            onTrigger = { onDirection(SpecialKey.DOWN) },
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+/**
+ * Large, tactile arrow keycap inside the D-Pad popover supporting instant tap & hold-to-repeat.
+ */
+@Composable
+private fun DpadArrowButton(
+    icon: ImageVector,
+    description: String,
+    onTrigger: () -> Unit,
+) {
+    val c = LocalAnywhereColors.current
+    val haptic = LocalHapticFeedback.current
+    val scope = rememberCoroutineScope()
+    var pressed by remember { mutableStateOf(false) }
 
     Box(
         modifier = Modifier
-            .width(60.dp)
-            .height(31.dp)
-            .clip(RoundedCornerShape(9.dp))
-            .background(if (activeDir != null) c.accent.copy(alpha = 0.14f) else c.surface)
+            .width(48.dp)
+            .height(42.dp)
+            .clip(RoundedCornerShape(13.dp))
+            .background(
+                if (pressed) {
+                    c.accent.copy(alpha = if (c.isDark) 0.26f else 0.18f)
+                } else {
+                    c.foreground.copy(alpha = if (c.isDark) 0.08f else 0.06f)
+                },
+            )
             .border(
-                width = 0.8.dp,
-                color = if (activeDir != null) c.accent.copy(alpha = 0.65f) else c.border,
-                shape = RoundedCornerShape(9.dp),
+                width = 0.75.dp,
+                color = if (pressed) c.accent.copy(alpha = 0.65f) else c.foreground.copy(alpha = if (c.isDark) 0.10f else 0.08f),
+                shape = RoundedCornerShape(13.dp),
             )
             .pointerInput(Unit) {
                 awaitEachGesture {
                     val down = awaitFirstDown(requireUnconsumed = false)
-                    flashJob?.cancel()
-                    val origin = down.position
-                    var dragTriggered = false
-                    var lastStepPos = origin
-                    var currentDir: SpecialKey? = null
-                    var repeatJob: Job? = null
-
+                    down.consume()
+                    pressed = true
+                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    onTrigger()
+                    val repeatJob = scope.launch {
+                        delay(330L)
+                        while (true) {
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            onTrigger()
+                            delay(105L)
+                        }
+                    }
                     try {
                         while (true) {
-                            val event = awaitPointerEvent()
-                            val change = event.changes.firstOrNull { it.id == down.id } ?: break
-                            if (!change.pressed) {
-                                // Quick quadrant tap (never crossed drag threshold)
-                                if (!dragTriggered) {
-                                    val halfW = (size.width / 2f).coerceAtLeast(1f)
-                                    val halfH = (size.height / 2f).coerceAtLeast(1f)
-                                    val nx = (origin.x - halfW) / halfW
-                                    val ny = (origin.y - halfH) / halfH
-                                    val tappedDir = if (abs(nx) >= abs(ny)) {
-                                        if (nx >= 0f) SpecialKey.RIGHT else SpecialKey.LEFT
-                                    } else {
-                                        if (ny >= 0f) SpecialKey.DOWN else SpecialKey.UP
-                                    }
-                                    activeDir = tappedDir
-                                    emitDir(tappedDir)
-                                    flashJob = scope.launch {
-                                        delay(150L)
-                                        activeDir = null
-                                    }
-                                }
-                                break
-                            }
-
-                            val totalDx = change.position.x - origin.x
-                            val totalDy = change.position.y - origin.y
-                            if (!dragTriggered && hypot(totalDx, totalDy) >= dragThresholdPx) {
-                                dragTriggered = true
-                                val dir = if (abs(totalDx) >= abs(totalDy)) {
-                                    if (totalDx > 0f) SpecialKey.RIGHT else SpecialKey.LEFT
-                                } else {
-                                    if (totalDy > 0f) SpecialKey.DOWN else SpecialKey.UP
-                                }
-                                currentDir = dir
-                                activeDir = dir
-                                lastStepPos = change.position
-                                emitDir(dir)
-                                repeatJob?.cancel()
-                                repeatJob = scope.launch {
-                                    delay(360L)
-                                    while (true) {
-                                        currentDir?.let { emitDir(it) }
-                                        delay(120L)
-                                    }
-                                }
-                                change.consume()
-                            } else if (dragTriggered) {
-                                val stepDx = change.position.x - lastStepPos.x
-                                val stepDy = change.position.y - lastStepPos.y
-                                if (hypot(stepDx, stepDy) >= stepStridePx) {
-                                    val dir = if (abs(stepDx) >= abs(stepDy)) {
-                                        if (stepDx > 0f) SpecialKey.RIGHT else SpecialKey.LEFT
-                                    } else {
-                                        if (stepDy > 0f) SpecialKey.DOWN else SpecialKey.UP
-                                    }
-                                    currentDir = dir
-                                    activeDir = dir
-                                    lastStepPos = change.position
-                                    emitDir(dir)
-                                    repeatJob?.cancel()
-                                    repeatJob = scope.launch {
-                                        delay(360L)
-                                        while (true) {
-                                            currentDir?.let { emitDir(it) }
-                                            delay(120L)
-                                        }
-                                    }
-                                }
-                                change.consume()
-                            }
+                            val ev = awaitPointerEvent()
+                            val change = ev.changes.firstOrNull { it.id == down.id } ?: break
+                            if (!change.pressed) break
                         }
                     } finally {
-                        repeatJob?.cancel()
-                        if (dragTriggered) {
-                            activeDir = null
-                        }
+                        repeatJob.cancel()
+                        pressed = false
                     }
                 }
             },
         contentAlignment = Alignment.Center,
     ) {
-        val mutedInk = c.muted.copy(alpha = 0.82f)
-        val activeInk = c.accent
-        val centerDot = c.dim.copy(alpha = 0.45f)
-
-        Canvas(modifier = Modifier.fillMaxSize()) {
-            val cx = size.width * 0.5f
-            val cy = size.height * 0.5f
-            val sw = 1.55.dp.toPx()
-            val arm = 3.2.dp.toPx()
-            val stroke = Stroke(width = sw, cap = StrokeCap.Round, join = StrokeJoin.Round)
-
-            // Center subtle tactile pivot dot
-            drawCircle(
-                color = if (activeDir != null) activeInk.copy(alpha = 0.65f) else centerDot,
-                radius = 1.5.dp.toPx(),
-                center = Offset(cx, cy),
-            )
-
-            // Up chevron
-            val upY = cy - 7.8.dp.toPx()
-            drawPath(
-                path = Path().apply {
-                    moveTo(cx - arm, upY + arm * 0.72f)
-                    lineTo(cx, upY)
-                    lineTo(cx + arm, upY + arm * 0.72f)
-                },
-                color = if (activeDir == SpecialKey.UP) activeInk else mutedInk,
-                style = stroke,
-            )
-
-            // Down chevron
-            val downY = cy + 7.8.dp.toPx()
-            drawPath(
-                path = Path().apply {
-                    moveTo(cx - arm, downY - arm * 0.72f)
-                    lineTo(cx, downY)
-                    lineTo(cx + arm, downY - arm * 0.72f)
-                },
-                color = if (activeDir == SpecialKey.DOWN) activeInk else mutedInk,
-                style = stroke,
-            )
-
-            // Left chevron
-            val leftX = cx - 15.dp.toPx()
-            drawPath(
-                path = Path().apply {
-                    moveTo(leftX + arm * 0.72f, cy - arm)
-                    lineTo(leftX, cy)
-                    lineTo(leftX + arm * 0.72f, cy + arm)
-                },
-                color = if (activeDir == SpecialKey.LEFT) activeInk else mutedInk,
-                style = stroke,
-            )
-
-            // Right chevron
-            val rightX = cx + 15.dp.toPx()
-            drawPath(
-                path = Path().apply {
-                    moveTo(rightX - arm * 0.72f, cy - arm)
-                    lineTo(rightX, cy)
-                    lineTo(rightX - arm * 0.72f, cy + arm)
-                },
-                color = if (activeDir == SpecialKey.RIGHT) activeInk else mutedInk,
-                style = stroke,
-            )
-        }
-
-        // Crisp floating glass HUD above thumb so direction is always visible while pressing/sliding
-        activeDir?.let { dir ->
-            val glyph = when (dir) {
-                SpecialKey.UP -> "↑"
-                SpecialKey.DOWN -> "↓"
-                SpecialKey.LEFT -> "←"
-                SpecialKey.RIGHT -> "→"
-                else -> ""
-            }
-            Popup(
-                alignment = Alignment.TopCenter,
-                offset = IntOffset(0, popupOffsetY),
-            ) {
-                Box(
-                    modifier = Modifier
-                        .size(34.dp)
-                        .clip(CircleShape)
-                        .background(c.popover.copy(alpha = 0.96f))
-                        .border(0.9.dp, c.accent.copy(alpha = 0.55f), CircleShape),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Text(
-                        text = glyph,
-                        color = c.accent,
-                        fontSize = 15.sp,
-                        fontWeight = FontWeight.Bold,
-                    )
-                }
-            }
-        }
+        Icon(
+            imageVector = icon,
+            contentDescription = description,
+            tint = if (pressed) c.accent else c.foreground,
+            modifier = Modifier.size(24.dp),
+        )
     }
 }
 
