@@ -1,0 +1,199 @@
+package dev.anywhere.core.ssh
+
+import dev.anywhere.core.protocol.ByteTransport
+import net.schmizz.sshj.DefaultConfig
+import net.schmizz.sshj.SSHClient
+import net.schmizz.sshj.connection.channel.direct.Session
+import net.schmizz.sshj.transport.verification.HostKeyVerifier
+import net.schmizz.sshj.userauth.password.PasswordUtils
+import java.io.IOException
+import java.io.InputStream
+import java.io.OutputStream
+import java.security.PublicKey
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
+import kotlin.concurrent.thread
+
+/**
+ * Direct IP-level SSH exec transport to stock `hc connect` (NO PTY, zero server-side plugin).
+ *
+ * Security guarantees:
+ * 1. Verifies/pins the SSH host key BEFORE any password or private key is ever transmitted.
+ * 2. Hard-stops on a changed host key ([HostKeyChangedException]).
+ * 3. Uses exec channel without PTY so 9-byte binary frames pass byte-cleanly.
+ * 4. Keeps bounded 8 KiB stderr capture for crisp diagnostics.
+ */
+class SshHcTransport private constructor(
+    private val ssh: SSHClient,
+    private val session: Session,
+    private val command: Session.Command,
+    private val stderrRef: AtomicReference<String>,
+) : ByteTransport {
+
+    private val closed = AtomicBoolean(false)
+
+    override val input: InputStream = command.inputStream
+    override val output: OutputStream = command.outputStream
+    override val isOpen: Boolean get() = !closed.get() && ssh.isConnected && command.isOpen
+
+    override fun stderrPreview(): String = stderrRef.get()
+
+    override fun close() {
+        if (!closed.compareAndSet(false, true)) return
+        runCatching { command.outputStream.close() }
+        runCatching { command.close() }
+        runCatching { session.close() }
+        runCatching { ssh.disconnect() }
+        runCatching { ssh.close() }
+    }
+
+    companion object {
+        private const val CONNECT_TIMEOUT_MS = 12_000
+        private const val SOCKET_TIMEOUT_MS = 0 // Long-lived streaming exec channel; keepalive probes liveness
+        private const val KEEPALIVE_SEC = 15
+        private const val MAX_STDERR_BYTES = 8_192
+
+        /** Builds a POSIX-safe non-interactive exec command that finds `hc` even when `~/.local/bin` isn't on PATH. */
+        fun buildRemoteHcCommand(hcPath: String = "", sessionName: String = ""): String {
+            val trimmedPath = hcPath.trim()
+            val trimmedSession = sessionName.trim()
+            val sessionArgs = if (trimmedSession.isNotEmpty()) {
+                " --session ${shellQuote(trimmedSession)}"
+            } else {
+                ""
+            }
+            if (trimmedPath.isNotEmpty()) {
+                return "exec ${shellQuote(trimmedPath)} connect$sessionArgs"
+            }
+            return "sh -c '" +
+                "for p in herdr-core hc \"\$HOME/.local/bin/herdr-core\" \"\$HOME/.local/bin/hc\" /opt/homebrew/bin/hc /usr/local/bin/hc; do " +
+                "if command -v \"\$p\" >/dev/null 2>&1; then exec \"\$p\" connect$sessionArgs; fi; " +
+                "done; " +
+                "echo \"hc not found in PATH or ~/.local/bin\" >&2; exit 127'"
+        }
+
+        private fun shellQuote(raw: String): String =
+            "'" + raw.replace("'", "'\\''") + "'"
+
+        /**
+         * Opens a verified SSH connection to [config.host]:[config.port] and launches `hc connect`.
+         * Throws [HostKeyUntrustedException] or [HostKeyChangedException] before authenticating if unverified.
+         */
+        @Throws(IOException::class)
+        fun open(
+            config: IpHostConfig,
+            devicePrivateKeyPem: String = "",
+        ): SshHcTransport {
+            Ed25519KeyTools.ensureBouncyCastleProvider()
+
+            val sshConfig = DefaultConfig()
+            val ssh = SSHClient(sshConfig)
+            ssh.connectTimeout = CONNECT_TIMEOUT_MS
+            ssh.timeout = SOCKET_TIMEOUT_MS
+
+            val hostKeyFailure = AtomicReference<IOException?>(null)
+            ssh.addHostKeyVerifier(object : HostKeyVerifier {
+                override fun verify(hostname: String, port: Int, key: PublicKey): Boolean {
+                    val actual = Ed25519KeyTools.computeHostKeySha256(key)
+                    val pinned = config.pinnedHostKeySha256?.trim()?.takeIf { it.isNotEmpty() }
+                    return when {
+                        pinned == null -> {
+                            hostKeyFailure.set(
+                                HostKeyUntrustedException(
+                                    host = config.host.trim(),
+                                    port = config.port,
+                                    algorithm = key.algorithm,
+                                    sha256Fingerprint = actual,
+                                ),
+                            )
+                            false
+                        }
+                        pinned != actual -> {
+                            hostKeyFailure.set(
+                                HostKeyChangedException(
+                                    host = config.host.trim(),
+                                    port = config.port,
+                                    algorithm = key.algorithm,
+                                    expectedSha256 = pinned,
+                                    actualSha256 = actual,
+                                ),
+                            )
+                            false
+                        }
+                        else -> true
+                    }
+                }
+
+                override fun findExistingAlgorithms(hostname: String, port: Int): MutableList<String> = mutableListOf()
+            })
+
+            try {
+                try {
+                    ssh.connect(config.host.trim(), config.port)
+                } catch (e: Throwable) {
+                    hostKeyFailure.get()?.let { throw it }
+                    throw IOException("SSH connect failed (${config.endpointLabel}): ${e.message}", e)
+                }
+                hostKeyFailure.get()?.let { throw it }
+
+                ssh.connection.keepAlive.keepAliveInterval = KEEPALIVE_SEC
+
+                val user = config.username.trim()
+                if (user.isEmpty()) throw IOException("SSH username is required")
+
+                when (config.authMode) {
+                    SshAuthMode.PASSWORD -> {
+                        ssh.authPassword(user, config.password)
+                    }
+                    SshAuthMode.DEVICE_KEY -> {
+                        val pem = devicePrivateKeyPem.trim()
+                        if (pem.isEmpty()) throw IOException("Device Ed25519 key is not initialized")
+                        val kp = Ed25519KeyTools.tryLoadPkcs8Ed25519KeyProvider(pem)
+                            ?: ssh.loadKeys(pem, null, null)
+                        ssh.authPublickey(user, kp)
+                    }
+                    SshAuthMode.IMPORTED_KEY -> {
+                        val pem = config.privateKeyPem.trim()
+                        if (pem.isEmpty()) throw IOException("Private key PEM is empty")
+                        val kp = if (config.privateKeyPassphrase.isEmpty()) {
+                            Ed25519KeyTools.tryLoadPkcs8Ed25519KeyProvider(pem) ?: ssh.loadKeys(pem, null, null)
+                        } else {
+                            val finder = PasswordUtils.createOneOff(config.privateKeyPassphrase.toCharArray())
+                            ssh.loadKeys(pem, null, finder)
+                        }
+                        ssh.authPublickey(user, kp)
+                    }
+                }
+
+                val session = ssh.startSession()
+                // CRITICAL: Do NOT call session.allocateDefaultPTY() — binary frames require raw exec channel!
+                val cmdStr = buildRemoteHcCommand(config.hcPath, config.sessionName)
+                val cmd = session.exec(cmdStr)
+
+                val stderrRef = AtomicReference("")
+                thread(isDaemon = true, name = "ssh-stderr-${config.host}") {
+                    val buf = ByteArray(1024)
+                    val acc = StringBuilder()
+                    runCatching {
+                        val errStream = cmd.errorStream
+                        while (true) {
+                            val n = errStream.read(buf)
+                            if (n <= 0) break
+                            if (acc.length < MAX_STDERR_BYTES) {
+                                acc.append(String(buf, 0, n, Charsets.UTF_8))
+                                stderrRef.set(acc.toString().take(MAX_STDERR_BYTES))
+                            }
+                        }
+                    }
+                }
+
+                return SshHcTransport(ssh, session, cmd, stderrRef)
+            } catch (t: Throwable) {
+                runCatching { ssh.disconnect() }
+                runCatching { ssh.close() }
+                if (t is IOException) throw t
+                throw IOException("SSH setup failed (${config.endpointLabel}): ${t.message}", t)
+            }
+        }
+    }
+}

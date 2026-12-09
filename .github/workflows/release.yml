@@ -1,0 +1,211 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g. v0.1.0)'
+        required: true
+        type: string
+      notes:
+        description: 'Optional release notes shown in-app and on GitHub Release'
+        required: false
+        default: ''
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release-android:
+    name: Build, Sign & Publish Android Release
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Resolve SemVer version metadata
+        id: meta
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG_NAME="${{ inputs.tag }}"
+          else
+            TAG_NAME="${GITHUB_REF_NAME}"
+          fi
+
+          if [[ ! "$TAG_NAME" =~ ^v([0-9]+)\.([0-9]+)\.([0-9]+)(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "Invalid SemVer tag: $TAG_NAME (expected vX.Y.Z)" >&2
+            exit 1
+          fi
+
+          MAJOR="${BASH_REMATCH[1]}"
+          MINOR="${BASH_REMATCH[2]}"
+          PATCH="${BASH_REMATCH[3]}"
+          VERSION_NAME="${TAG_NAME#v}"
+          VERSION_CODE=$(( MAJOR * 10000 + MINOR * 100 + PATCH ))
+
+          echo "tag_name=${TAG_NAME}" >> "$GITHUB_OUTPUT"
+          echo "version_name=${VERSION_NAME}" >> "$GITHUB_OUTPUT"
+          echo "version_code=${VERSION_CODE}" >> "$GITHUB_OUTPUT"
+          echo "Resolved ${TAG_NAME} -> versionName=${VERSION_NAME}, versionCode=${VERSION_CODE}"
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Run full unit test suite
+        run: |
+          chmod +x gradlew
+          ./gradlew :core:protocol:test :core:vt:test :core:ssh:test :app:testDebugUnitTest --stacktrace
+
+      - name: Decode Android Release Keystore
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          if [ -z "$KEYSTORE_B64" ]; then
+            echo "Missing ANDROID_KEYSTORE_BASE64 secret" >&2
+            exit 1
+          fi
+          printf '%s' "$KEYSTORE_B64" | base64 --decode > "${{ runner.temp }}/release.keystore"
+
+      - name: Assemble signed Release APK
+        env:
+          ANDROID_KEYSTORE_PATH: ${{ runner.temp }}/release.keystore
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          ./gradlew :app:assembleRelease \
+            -PversionName="${{ steps.meta.outputs.version_name }}" \
+            -PversionCode="${{ steps.meta.outputs.version_code }}" \
+            --stacktrace
+
+      - name: Verify APK signature and build OTA manifest
+        id: bundle
+        env:
+          TAG_NAME: ${{ steps.meta.outputs.tag_name }}
+          VERSION_NAME: ${{ steps.meta.outputs.version_name }}
+          VERSION_CODE: ${{ steps.meta.outputs.version_code }}
+          MANUAL_NOTES: ${{ inputs.notes }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          RAW_APK="app/build/outputs/apk/release/app-release.apk"
+          if [ ! -f "$RAW_APK" ]; then
+            echo "Signed release APK not found at $RAW_APK" >&2
+            exit 1
+          fi
+
+          APKSIGNER="$(find "${ANDROID_HOME:-$ANDROID_SDK_ROOT}/build-tools" -name apksigner 2>/dev/null | sort -V | tail -n 1 || true)"
+          if [ -n "$APKSIGNER" ]; then
+            "$APKSIGNER" verify --print-certs "$RAW_APK"
+          fi
+
+          APK_NAME="Anywhere-${TAG_NAME}.apk"
+          cp "$RAW_APK" "dist/${APK_NAME}"
+
+          SHA256="$(sha256sum "dist/${APK_NAME}" | awk '{print $1}')"
+          SIZE_BYTES="$(stat -c%s "dist/${APK_NAME}")"
+          PUBLISHED_AT="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
+          APK_URL="https://github.com/${REPO}/releases/download/${TAG_NAME}/${APK_NAME}"
+
+          printf '%s  %s\n' "$SHA256" "$APK_NAME" > "dist/${APK_NAME}.sha256"
+
+          # Build clean in-app changelog from manual input or commits since previous SemVer tag
+          if [ -n "${MANUAL_NOTES}" ]; then
+            NOTES="${MANUAL_NOTES}"
+          else
+            PREV_TAG="$(git tag --list 'v*' --sort=-v:refname | grep -Fxv "$TAG_NAME" | head -n 1 || true)"
+            if [ -n "$PREV_TAG" ]; then
+              NOTES="$(git log "${PREV_TAG}..HEAD" --no-merges --pretty=format:'- %s' | head -n 20)"
+            else
+              NOTES="$(cat <<'EOF'
+          - 首个公开发行版：纯 IP 级 SSH 直连 herdr-core（零服务端侵入）
+          - 「此刻」群聊调度 + Agent 品牌头像系统 + 焦点抽屉跨端同步
+          - 「节点」N 跳视角树 + 120Hz 扁平虚拟化列表 + Core RPC 测速
+          - 120Hz 适配/宽屏双模终端 + 极简快捷键与四向触控聚合方向键
+          - 内置 GitHub Releases 零限流 OTA 自动更新与 SHA-256 完整性校验
+          EOF
+          )"
+            fi
+          fi
+
+          python3 - "$VERSION_NAME" "$VERSION_CODE" "$TAG_NAME" "$APK_NAME" "$APK_URL" "$SHA256" "$SIZE_BYTES" "$PUBLISHED_AT" "$NOTES" <<'PY'
+          import json, sys
+          _, ver, code, tag, apk_name, apk_url, sha, size, pub, notes = sys.argv
+          manifest = {
+              "versionName": ver,
+              "versionCode": int(code),
+              "tagName": tag,
+              "apkName": apk_name,
+              "apkUrl": apk_url,
+              "sha256": sha,
+              "sizeBytes": int(size),
+              "publishedAt": pub,
+              "notes": notes.strip(),
+          }
+          with open("dist/update.json", "w", encoding="utf-8") as f:
+              json.dump(manifest, f, ensure_ascii=False, indent=2)
+              f.write("\n")
+          PY
+
+          cat dist/update.json
+
+          {
+            echo "## Anywhere ${TAG_NAME}"
+            echo ""
+            echo "${NOTES}"
+            echo ""
+            echo "### 安装包校验 (SHA-256)"
+            echo '```text'
+            cat "dist/${APK_NAME}.sha256"
+            echo '```'
+          } > dist/release-notes.md
+
+          echo "apk_name=${APK_NAME}" >> "$GITHUB_OUTPUT"
+
+      - name: Clean up temporary keystore
+        if: always()
+        run: rm -f "${{ runner.temp }}/release.keystore"
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG_NAME: ${{ steps.meta.outputs.tag_name }}
+          APK_NAME: ${{ steps.bundle.outputs.apk_name }}
+        run: |
+          if gh release view "$TAG_NAME" >/dev/null 2>&1; then
+            gh release edit "$TAG_NAME" \
+              --title "Anywhere ${TAG_NAME}" \
+              --notes-file dist/release-notes.md
+            gh release upload "$TAG_NAME" \
+              "dist/${APK_NAME}" \
+              "dist/${APK_NAME}.sha256" \
+              dist/update.json \
+              --clobber
+          else
+            gh release create "$TAG_NAME" \
+              "dist/${APK_NAME}" \
+              "dist/${APK_NAME}.sha256" \
+              dist/update.json \
+              --title "Anywhere ${TAG_NAME}" \
+              --notes-file dist/release-notes.md
+          fi

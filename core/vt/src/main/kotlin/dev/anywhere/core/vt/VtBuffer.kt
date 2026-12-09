@@ -1,0 +1,155 @@
+package dev.anywhere.core.vt
+
+/**
+ * Primitive flat-array terminal row: zero boxed Cell objects per character for 120Hz GC-free streaming.
+ */
+object CellAttr {
+    const val BOLD: Int = 1 shl 0
+    const val DIM: Int = 1 shl 1
+    const val ITALIC: Int = 1 shl 2
+    const val UNDERLINE: Int = 1 shl 3
+    const val INVERSE: Int = 1 shl 4
+    const val STRIKE: Int = 1 shl 5
+    const val WIDE: Int = 1 shl 6
+    const val WIDE_CONT: Int = 1 shl 7
+}
+
+class VtRow(cols: Int) {
+    var cols: Int = cols
+        private set
+    var codepoints = IntArray(cols) { ' '.code }
+        private set
+    var fg = IntArray(cols) { TerminalPalette.COLOR_DEFAULT }
+        private set
+    var bg = IntArray(cols) { TerminalPalette.COLOR_DEFAULT }
+        private set
+    var attrs = IntArray(cols)
+        private set
+    var wrapped: Boolean = false
+
+    fun clear(fromCol: Int = 0, toColExclusive: Int = cols, fillBg: Int = TerminalPalette.COLOR_DEFAULT) {
+        val s = fromCol.coerceIn(0, cols)
+        val e = toColExclusive.coerceIn(s, cols)
+        for (i in s until e) {
+            codepoints[i] = ' '.code
+            fg[i] = TerminalPalette.COLOR_DEFAULT
+            bg[i] = fillBg
+            attrs[i] = 0
+        }
+        if (s == 0 && e == cols) wrapped = false
+    }
+
+    fun setCell(col: Int, cp: Int, fgColor: Int, bgColor: Int, attr: Int) {
+        if (col !in 0 until cols) return
+        codepoints[col] = cp
+        fg[col] = fgColor
+        bg[col] = bgColor
+        attrs[col] = attr
+    }
+
+    fun insertChars(at: Int, count: Int, fillBg: Int) {
+        if (at !in 0 until cols || count <= 0) return
+        val n = count.coerceAtMost(cols - at)
+        for (i in cols - 1 downTo at + n) {
+            codepoints[i] = codepoints[i - n]
+            fg[i] = fg[i - n]
+            bg[i] = bg[i - n]
+            attrs[i] = attrs[i - n]
+        }
+        clear(at, at + n, fillBg)
+    }
+
+    fun deleteChars(at: Int, count: Int, fillBg: Int) {
+        if (at !in 0 until cols || count <= 0) return
+        val n = count.coerceAtMost(cols - at)
+        for (i in at until cols - n) {
+            codepoints[i] = codepoints[i + n]
+            fg[i] = fg[i + n]
+            bg[i] = bg[i + n]
+            attrs[i] = attrs[i + n]
+        }
+        clear(cols - n, cols, fillBg)
+    }
+
+    fun resize(newCols: Int) {
+        if (newCols == cols) return
+        val copyLen = minOf(cols, newCols)
+        codepoints = IntArray(newCols) { if (it < copyLen) codepoints[it] else ' '.code }
+        fg = IntArray(newCols) { if (it < copyLen) fg[it] else TerminalPalette.COLOR_DEFAULT }
+        bg = IntArray(newCols) { if (it < copyLen) bg[it] else TerminalPalette.COLOR_DEFAULT }
+        attrs = IntArray(newCols) { if (it < copyLen) attrs[it] else 0 }
+        cols = newCols
+    }
+
+    fun copyOf(): VtRow = VtRow(cols).also { dst ->
+        System.arraycopy(codepoints, 0, dst.codepoints, 0, cols)
+        System.arraycopy(fg, 0, dst.fg, 0, cols)
+        System.arraycopy(bg, 0, dst.bg, 0, cols)
+        System.arraycopy(attrs, 0, dst.attrs, 0, cols)
+        dst.wrapped = wrapped
+    }
+
+    fun toPlainString(): String {
+        var lastNonSpace = cols - 1
+        while (lastNonSpace >= 0 && codepoints[lastNonSpace] == ' '.code && (attrs[lastNonSpace] and CellAttr.WIDE_CONT) == 0) {
+            lastNonSpace--
+        }
+        if (lastNonSpace < 0) return ""
+        val sb = StringBuilder(lastNonSpace + 1)
+        for (i in 0..lastNonSpace) {
+            if ((attrs[i] and CellAttr.WIDE_CONT) != 0) continue
+            val cp = codepoints[i]
+            if (cp in 0..0x10FFFF) sb.appendCodePoint(cp)
+        }
+        return sb.toString()
+    }
+}
+
+/**
+ * Immutable frame snapshot read by the 120Hz Compose Canvas renderer without holding the emulator lock.
+ */
+class VtSnapshot(
+    val generation: Long,
+    val cols: Int,
+    val rows: Int,
+    val lines: Array<VtRow>,
+    val cursorRow: Int,
+    val cursorCol: Int,
+    val cursorVisible: Boolean,
+    val isAlternateScreen: Boolean,
+    val scrollbackSize: Int,
+    val scrollOffset: Int,
+    val title: String,
+    val appCursorMode: Boolean,
+    val bracketedPasteMode: Boolean,
+)
+
+object CharWidth {
+    /** Fast East-Asian wide-character & emoji cell-width lookup (returns 0, 1, or 2). */
+    fun wcwidth(cp: Int): Int {
+        if (cp == 0) return 0
+        if (cp < 32 || (cp in 0x7F..0x9F)) return 0
+        // Combining marks
+        if (cp in 0x0300..0x036F || cp in 0x1AB0..0x1AFF || cp in 0x1DC0..0x1DFF ||
+            cp in 0x20D0..0x20FF || cp in 0xFE00..0xFE0F || cp in 0xFE20..0xFE2F ||
+            cp == 0x200D
+        ) return 0
+        // Fast ASCII path
+        if (cp < 0x1100) return 1
+        // CJK, Hangul, Kana, Fullwidth, Emoji
+        if (cp in 0x1100..0x115F ||
+            cp == 0x2329 || cp == 0x232A ||
+            cp in 0x2E80..0x303E ||
+            cp in 0x3040..0xA4CF ||
+            cp in 0xAC00..0xD7A3 ||
+            cp in 0xF900..0xFAFF ||
+            cp in 0xFE10..0xFE19 ||
+            cp in 0xFE30..0xFE6F ||
+            cp in 0xFF00..0xFF60 ||
+            cp in 0xFFE0..0xFFE6 ||
+            cp in 0x1F300..0x1FAFF ||
+            cp in 0x20000..0x3FFFD
+        ) return 2
+        return 1
+    }
+}

@@ -1,0 +1,1545 @@
+package dev.anywhere.app.data
+
+import android.content.Context
+import dev.anywhere.app.BuildConfig
+import dev.anywhere.app.service.KeepAliveService
+import dev.anywhere.core.protocol.CoreClient
+import dev.anywhere.core.protocol.DisplayFacts
+import dev.anywhere.core.protocol.EffectiveAttention
+import dev.anywhere.core.protocol.MachineInfo
+import dev.anywhere.core.protocol.StatusTransition
+import dev.anywhere.core.protocol.StreamEvent
+import dev.anywhere.core.protocol.TerminalRecord
+import dev.anywhere.core.protocol.WireLimits
+import dev.anywhere.core.ssh.IpHostConfig
+import dev.anywhere.core.vt.SpecialKey
+import dev.anywhere.core.vt.VtEmulator
+import dev.anywhere.core.vt.VtKeyEncoder
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.sync.withPermit
+import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicLong
+
+/**
+ * Single source of truth coordinating all independent IP [HostSession]s, the Telegram-style
+ * Central Dispatch state machine, Triage Radar, and the active 120Hz VT stream session.
+ */
+class AnywhereRepository(private val appContext: Context) {
+
+    private val store = HostStore(appContext)
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    private val deviceKey = store.getOrCreateDeviceKey()
+
+    private val sessions = ConcurrentHashMap<String, HostSession>()
+    private val sessionCollectorJobs = ConcurrentHashMap<String, Job>()
+    private val seenEventKeys = ConcurrentHashMap.newKeySet<String>()
+    private val msgSeq = AtomicLong(1L)
+
+    // Remote AI summary model registry & card summary scheduler
+    private data class CachedCardSummary(
+        val signature: String,
+        val summary: String,
+        val updatedMs: Long,
+    )
+
+    private val modelsByHost = ConcurrentHashMap<String, List<RemoteModelOption>>()
+    private val activeModelScans = AtomicLong(0L)
+    private val draftingAgentsById = ConcurrentHashMap<String, String>()
+    private val cardSummaryCache = ConcurrentHashMap<String, CachedCardSummary>()
+    private val inFlightCardKeys = ConcurrentHashMap.newKeySet<String>()
+    private val cardSummaryGate = Semaphore(2)
+    private val dispatchSummaryGate = Semaphore(2)
+    private val persistMutex = Mutex()
+
+    @Volatile
+    private var cachedHosts: List<IpHostConfig> = emptyList()
+
+    private val _state = MutableStateFlow(
+        AnywhereUiState(
+            devicePublicKey = deviceKey.openSshPublicKey,
+            deviceKeyFingerprint = deviceKey.fingerprintSha256,
+        ),
+    )
+    val state: StateFlow<AnywhereUiState> = _state.asStateFlow()
+
+    /** Monotonic frame generation tick for 120Hz Canvas terminal redraws without full screen recomposition. */
+    private val _terminalFrameTick = MutableStateFlow(0L)
+    val terminalFrameTick: StateFlow<Long> = _terminalFrameTick.asStateFlow()
+
+    private var activeAttachJob: Job? = null
+    @Volatile
+    private var activeAttachClient: CoreClient? = null
+    @Volatile
+    private var activeAttachChannel: Int? = null
+
+    private var updateCheckJob: Job? = null
+    private var updateDownloadJob: Job? = null
+    @Volatile
+    private var lastUpdateCheckMs: Long = 0L
+
+    init {
+        val prefs = store.loadPrefs()
+        val savedHosts = store.loadHosts()
+        cachedHosts = savedHosts
+        lastUpdateCheckMs = prefs.lastUpdateCheckMs
+        _state.update {
+            it.copy(
+                darkTheme = prefs.darkTheme,
+                terminalFontSp = prefs.terminalFontSp,
+                fitPhoneOnOpen = prefs.fitPhoneOnOpen,
+                selectedSummaryModelKey = prefs.selectedSummaryModelKey,
+                machineProfiles = prefs.machineProfiles,
+                expandedMachineIds = prefs.expandedMachineIds.toSet(),
+                expandedSpaceIds = prefs.expandedSpaceIds.toSet(),
+                skippedUpdateVersion = prefs.skippedUpdateVersion,
+            )
+        }
+        for (host in savedHosts) {
+            mountSession(host)
+        }
+        rebuildSnapshot()
+
+        // Clean stale update APKs and run throttled silent background check (max 1x / 6h)
+        scope.launch(Dispatchers.IO) {
+            UpdateManager.cleanStaleCache(appContext)
+            delay(2_500L)
+            val now = System.currentTimeMillis()
+            if (now - lastUpdateCheckMs >= AUTO_UPDATE_INTERVAL_MS) {
+                checkForUpdates(manual = false)
+            }
+        }
+    }
+
+    // ---- IP Host Management ----
+
+    fun saveHost(config: IpHostConfig) {
+        val normalized = config.copy(
+            id = config.id.ifBlank { UUID.randomUUID().toString() },
+            host = config.host.trim(),
+            username = config.username.trim(),
+            label = config.label.trim(),
+        )
+        val existing = cachedHosts.toMutableList()
+        val idx = existing.indexOfFirst { it.id == normalized.id }
+        if (idx >= 0) existing[idx] = normalized else existing.add(normalized)
+        cachedHosts = existing
+        persistHostsAsync(existing)
+
+        val currentSession = sessions[normalized.id]
+        if (currentSession != null) {
+            currentSession.updateConfig(normalized, reconnect = true)
+        } else {
+            mountSession(normalized)
+        }
+        rebuildSnapshot()
+    }
+
+    fun deleteHost(hostId: String) {
+        sessionCollectorJobs.remove(hostId)?.cancel()
+        sessions.remove(hostId)?.stop()
+        modelsByHost.remove(hostId)
+        val updated = cachedHosts.filterNot { it.id == hostId }
+        cachedHosts = updated
+        persistHostsAsync(updated)
+        publishDiscoveredModels()
+        if (_state.value.activeTerminal?.hostId == hostId) {
+            detachActiveTerminal()
+        }
+        rebuildSnapshot()
+    }
+
+    fun reconnectHost(hostId: String) {
+        sessions[hostId]?.start()
+    }
+
+    fun trustAndReconnectHostKey(hostId: String, sha256Fingerprint: String) {
+        val hosts = cachedHosts.toMutableList()
+        val idx = hosts.indexOfFirst { it.id == hostId }
+        if (idx < 0) return
+        val updated = hosts[idx].copy(pinnedHostKeySha256 = sha256Fingerprint)
+        hosts[idx] = updated
+        cachedHosts = hosts
+        persistHostsAsync(hosts)
+        sessions[hostId]?.updateConfig(updated, reconnect = true)
+        rebuildSnapshot()
+    }
+
+    fun dismissHostKeyPrompt(hostId: String) {
+        sessions[hostId]?.stop()
+        rebuildSnapshot()
+    }
+
+    private fun mountSession(config: IpHostConfig) {
+        val session = HostSession(
+            initialConfig = config,
+            devicePrivateKeyPem = { deviceKey.privateKeyPkcs8Pem },
+            parentScope = scope,
+            onStatusTransition = { hostId, hostLabel, transition, client ->
+                handleStatusTransition(hostId, hostLabel, transition, client)
+            },
+            onMachinesReady = { hostId, hostLabel, coreName, client, machines ->
+                scanModelsForHost(hostId, hostLabel, coreName, client, machines)
+            },
+        )
+        sessions[config.id] = session
+        sessionCollectorJobs[config.id] = scope.launch {
+            session.snapshot.collect {
+                rebuildSnapshot()
+            }
+        }
+        if (config.enabled) session.start()
+    }
+
+    // ---- Preferences ----
+
+    fun toggleTheme() {
+        val next = !_state.value.darkTheme
+        _state.update { it.copy(darkTheme = next) }
+        persistPrefs()
+    }
+
+    fun setTerminalFontSp(sp: Float) {
+        val clamped = sp.coerceIn(9.5f, 22f)
+        _state.update { it.copy(terminalFontSp = clamped) }
+        persistPrefs()
+    }
+
+    fun setFitPhoneOnOpen(enabled: Boolean) {
+        _state.update { it.copy(fitPhoneOnOpen = enabled) }
+        persistPrefs()
+    }
+
+    fun clearToast() {
+        _state.update { it.copy(toastMessage = null) }
+    }
+
+    private fun flashToast(msg: String) {
+        _state.update { it.copy(toastMessage = msg) }
+        scope.launch {
+            delay(2_600L)
+            _state.update { if (it.toastMessage == msg) it.copy(toastMessage = null) else it }
+        }
+    }
+
+    fun showToast(msg: String) {
+        flashToast(msg)
+    }
+
+    fun selectDispatchTarget(globalKey: String?) {
+        _state.update { s ->
+            val keepQuote = globalKey != null && s.replyQuote?.globalKey == globalKey
+            s.copy(
+                dispatchTargetKey = globalKey,
+                replyQuote = if (keepQuote) s.replyQuote else null,
+            )
+        }
+    }
+
+    // ---- Space Machine Profile, Expansion & On-Demand RTT Probing ----
+
+    fun setMachineKindOverride(nodeId: String, kind: String?) {
+        updateMachineProfile(nodeId) { it.copy(kind = kind) }
+    }
+
+    fun toggleMachinePinned(nodeId: String) {
+        updateMachineProfile(nodeId) { prev ->
+            val next = !prev.pinned
+            prev.copy(pinned = next, archived = if (next) false else prev.archived)
+        }
+    }
+
+    fun toggleMachineArchived(nodeId: String) {
+        updateMachineProfile(nodeId) { prev ->
+            val next = !prev.archived
+            prev.copy(archived = next, pinned = if (next) false else prev.pinned)
+        }
+    }
+
+    fun resetMachineProfile(nodeId: String) {
+        _state.update { s -> s.copy(machineProfiles = s.machineProfiles - nodeId) }
+        persistPrefs()
+    }
+
+    private fun updateMachineProfile(nodeId: String, transform: (MachineProfileDto) -> MachineProfileDto) {
+        _state.update { s ->
+            val cur = s.machineProfiles[nodeId] ?: MachineProfileDto()
+            val next = transform(cur)
+            val updated = if (next.isDefault) s.machineProfiles - nodeId else s.machineProfiles + (nodeId to next)
+            s.copy(machineProfiles = updated)
+        }
+        persistPrefs()
+    }
+
+    fun toggleMachineExpanded(nodeId: String) {
+        _state.update { s ->
+            val next = if (nodeId in s.expandedMachineIds) s.expandedMachineIds - nodeId else s.expandedMachineIds + nodeId
+            s.copy(expandedMachineIds = next)
+        }
+        persistPrefs()
+    }
+
+    fun toggleSpaceExpanded(spaceId: String, currentlyExpanded: Boolean) {
+        _state.update { s ->
+            val next = if (currentlyExpanded) s.expandedSpaceIds - spaceId else s.expandedSpaceIds + spaceId
+            s.copy(expandedSpaceIds = next)
+        }
+        persistPrefs()
+    }
+
+    fun probeMachineRtt(hostId: String, machineName: String?) {
+        val probeKey = "$hostId::${machineName ?: "_local"}"
+        if (probeKey in _state.value.probingRttKeys) return
+        val session = sessions[hostId] ?: return
+        _state.update { it.copy(probingRttKeys = it.probingRttKeys + probeKey) }
+        scope.launch(Dispatchers.IO) {
+            try {
+                val ms = session.probeMachineNow(machineName)
+                if (ms != null) {
+                    flashToast("${machineName ?: session.currentConfig().displayTitle} · ${ms}ms")
+                } else {
+                    flashToast("测速超时，请检查连接")
+                }
+            } finally {
+                _state.update { it.copy(probingRttKeys = it.probingRttKeys - probeKey) }
+            }
+        }
+    }
+
+    private fun persistHostsAsync(hosts: List<IpHostConfig>) {
+        val snapshot = hosts.toList()
+        scope.launch(Dispatchers.IO) {
+            persistMutex.withLock {
+                store.saveHosts(snapshot)
+            }
+        }
+    }
+
+    private fun persistPrefs() {
+        val s = _state.value
+        val dto = AppPrefsDto(
+            darkTheme = s.darkTheme,
+            terminalFontSp = s.terminalFontSp,
+            fitPhoneOnOpen = s.fitPhoneOnOpen,
+            selectedSummaryModelKey = s.selectedSummaryModelKey,
+            machineProfiles = s.machineProfiles,
+            expandedMachineIds = s.expandedMachineIds.toList(),
+            expandedSpaceIds = s.expandedSpaceIds.toList(),
+            skippedUpdateVersion = s.skippedUpdateVersion,
+            lastUpdateCheckMs = lastUpdateCheckMs,
+        )
+        scope.launch(Dispatchers.IO) {
+            persistMutex.withLock {
+                store.savePrefs(dto)
+            }
+        }
+    }
+
+    // ---- GitHub Releases OTA Auto-Update ----
+
+    fun checkForUpdates(manual: Boolean) {
+        val curState = _state.value.updateState
+        if (curState is UpdateUiState.Downloading) {
+            if (manual) _state.update { it.copy(updateDialogOpen = true) }
+            return
+        }
+        if (curState is UpdateUiState.ReadyToInstall && manual) {
+            _state.update { it.copy(updateDialogOpen = true) }
+            return
+        }
+        if (updateCheckJob?.isActive == true) {
+            if (manual) _state.update { it.copy(updateDialogOpen = true) }
+            return
+        }
+
+        updateCheckJob = scope.launch(Dispatchers.IO) {
+            if (manual) {
+                _state.update { it.copy(updateState = UpdateUiState.Checking) }
+            }
+            val result = UpdateManager.fetchLatestManifest()
+            val now = System.currentTimeMillis()
+            lastUpdateCheckMs = now
+            persistPrefs()
+
+            result.onSuccess { manifest ->
+                if (UpdateManager.isNewerRelease(manifest)) {
+                    _state.update { s ->
+                        val nextSkipped = if (manual && s.skippedUpdateVersion == manifest.versionName) "" else s.skippedUpdateVersion
+                        s.copy(
+                            updateState = UpdateUiState.Available(manifest),
+                            skippedUpdateVersion = nextSkipped,
+                            updateBannerDismissed = false,
+                            updateDialogOpen = if (manual) true else s.updateDialogOpen,
+                        )
+                    }
+                    if (manual) persistPrefs()
+                } else {
+                    _state.update { it.copy(updateState = UpdateUiState.UpToDate(now)) }
+                    if (manual) {
+                        flashToast("当前已是最新版本 v${BuildConfig.VERSION_NAME}")
+                    }
+                }
+            }.onFailure { err ->
+                if (manual) {
+                    val msg = err.message?.takeIf { it.isNotBlank() } ?: "无法连接到 GitHub Release"
+                    _state.update { it.copy(updateState = UpdateUiState.Error(msg)) }
+                    flashToast("检查更新失败：$msg")
+                }
+            }
+        }
+    }
+
+    fun openUpdateDialog() {
+        val cur = _state.value.updateState
+        if (cur.activeManifest != null) {
+            _state.update { it.copy(updateDialogOpen = true) }
+        } else {
+            checkForUpdates(manual = true)
+        }
+    }
+
+    fun dismissUpdateDialog() {
+        _state.update { it.copy(updateDialogOpen = false) }
+    }
+
+    fun dismissUpdateBanner() {
+        _state.update { it.copy(updateBannerDismissed = true) }
+    }
+
+    fun skipUpdateVersion(versionName: String) {
+        _state.update {
+            it.copy(
+                skippedUpdateVersion = versionName,
+                updateDialogOpen = false,
+                updateBannerDismissed = true,
+            )
+        }
+        persistPrefs()
+        flashToast("已忽略 v${versionName.removePrefix("v")}")
+    }
+
+    fun downloadAndInstallUpdate() {
+        val manifest = _state.value.updateState.activeManifest ?: return
+        if (updateDownloadJob?.isActive == true) return
+        updateDownloadJob = scope.launch(Dispatchers.IO) {
+            _state.update {
+                it.copy(
+                    updateState = UpdateUiState.Downloading(
+                        manifest = manifest,
+                        progress = 0f,
+                        downloadedBytes = 0L,
+                        totalBytes = manifest.sizeBytes,
+                    ),
+                    updateDialogOpen = true,
+                )
+            }
+            runCatching {
+                UpdateManager.downloadVerifiedApk(appContext, manifest) { progress, downloaded, total ->
+                    _state.update { s ->
+                        if (s.updateState is UpdateUiState.Downloading) {
+                            s.copy(
+                                updateState = UpdateUiState.Downloading(
+                                    manifest = manifest,
+                                    progress = progress,
+                                    downloadedBytes = downloaded,
+                                    totalBytes = total,
+                                ),
+                            )
+                        } else {
+                            s
+                        }
+                    }
+                }
+            }.onSuccess { apkFile ->
+                _state.update {
+                    it.copy(
+                        updateState = UpdateUiState.ReadyToInstall(manifest, apkFile.absolutePath),
+                        updateDialogOpen = true,
+                    )
+                }
+                installDownloadedUpdate()
+            }.onFailure { err ->
+                if (err is CancellationException) {
+                    _state.update { it.copy(updateState = UpdateUiState.Available(manifest)) }
+                } else {
+                    val msg = err.message?.takeIf { it.isNotBlank() } ?: "下载失败"
+                    _state.update { it.copy(updateState = UpdateUiState.Error(msg, manifest)) }
+                }
+            }
+        }
+    }
+
+    fun cancelUpdateDownload() {
+        updateDownloadJob?.cancel()
+        updateDownloadJob = null
+    }
+
+    fun installDownloadedUpdate() {
+        val ready = _state.value.updateState as? UpdateUiState.ReadyToInstall ?: return
+        val file = java.io.File(ready.apkPath)
+        when (UpdateManager.launchApkInstaller(appContext, file)) {
+            InstallLaunchResult.LAUNCHED -> Unit
+            InstallLaunchResult.NEEDS_PERMISSION -> {
+                flashToast("请先开启「允许安装应用」权限，返回后点「安装更新」")
+            }
+            InstallLaunchResult.FAILED -> {
+                _state.update { it.copy(updateState = UpdateUiState.Error("无法拉起系统安装器，请重试", ready.manifest)) }
+            }
+        }
+    }
+
+    // ---- Remote Summary Model Discovery & Radar Card Summaries ----
+
+    fun selectSummaryModel(modelKey: String) {
+        val target = _state.value.discoveredModels.find { it.key == modelKey } ?: return
+        _state.update { it.copy(selectedSummaryModelKey = modelKey) }
+        persistPrefs()
+        flashToast("摘要模型：${target.displayName} · ${target.sourceLabel}")
+        ensureRadarSummaries(force = false)
+    }
+
+    fun rescanSummaryModels(showToast: Boolean = true) {
+        val onlineSessions = sessions.entries.mapNotNull { (hostId, session) ->
+            val client = session.currentClient() ?: return@mapNotNull null
+            val snap = session.snapshot.value
+            Triple(hostId, snap, client)
+        }
+        if (onlineSessions.isEmpty()) {
+            if (showToast) flashToast("暂无已连接的设备可扫描")
+            return
+        }
+        scope.launch(Dispatchers.IO) {
+            beginModelScan()
+            try {
+                coroutineScope {
+                    onlineSessions.map { (hostId, snap, client) ->
+                        async {
+                            val found = SummaryEngine.scanHostModels(
+                                hostId = hostId,
+                                hostLabel = snap.config.displayTitle,
+                                coreName = snap.coreName,
+                                client = client,
+                                connectedMachines = snap.machines,
+                            )
+                            modelsByHost[hostId] = found
+                        }
+                    }.awaitAll()
+                }
+                publishDiscoveredModels()
+                if (showToast) {
+                    val count = _state.value.discoveredModels.size
+                    val devices = _state.value.discoveredModels.map { "${it.sourceHostId}:${it.sourceLabel}" }.distinct().size
+                    flashToast(if (count > 0) "已从 $devices 台设备扫描到 $count 个模型" else "未在已连设备找到 models.json")
+                }
+                ensureRadarSummaries(force = false)
+            } finally {
+                endModelScan()
+            }
+        }
+    }
+
+    fun refreshAllSummaries() {
+        val livePair = resolveLiveSummaryModel()
+        if (livePair == null) {
+            flashToast("尚未发现可用摘要模型，正在扫描设备…")
+            rescanSummaryModels(showToast = true)
+            return
+        }
+        cardSummaryCache.clear()
+        flashToast("正在使用 ${livePair.second.displayName} 刷新摘要…")
+        ensureRadarSummaries(force = true)
+    }
+
+    fun ensureRadarSummaries(force: Boolean = false) {
+        if (resolveLiveSummaryModel() == null) return
+        val stateSnap = _state.value
+        val byKey = stateSnap.terminals.associateBy { it.globalKey }
+        val prioritized = LinkedHashMap<String, UnifiedTerminal>()
+        for (t in stateSnap.terminals) {
+            if (!t.record.isLive) continue
+            if (t.attention == EffectiveAttention.BLOCKED ||
+                t.attention == EffectiveAttention.ERROR ||
+                t.attention == EffectiveAttention.DONE ||
+                t.attention == EffectiveAttention.WORKING
+            ) {
+                prioritized[t.globalKey] = t
+            }
+        }
+        for (rk in stateSnap.recentKeys) {
+            val t = byKey[rk] ?: continue
+            if (t.record.isLive) prioritized.putIfAbsent(t.globalKey, t)
+        }
+        val targets = prioritized.values.take(MAX_RADAR_SUMMARIES)
+        if (targets.isEmpty()) return
+
+        val now = System.currentTimeMillis()
+        for (term in targets) {
+            val sig = "${term.attention.name}:${term.record.turn}"
+            val cached = cardSummaryCache[term.globalKey]
+            val fresh = if (force || cached == null || cached.signature != sig) {
+                false
+            } else if (term.attention == EffectiveAttention.WORKING) {
+                (now - cached.updatedMs) < WORKING_SUMMARY_COOLDOWN_MS
+            } else {
+                true
+            }
+            if (fresh) continue
+            if (!inFlightCardKeys.add(term.globalKey)) continue
+
+            scope.launch(Dispatchers.IO) {
+                try {
+                    cardSummaryGate.withPermit {
+                        val termClient = sessions[term.hostId]?.currentClient() ?: return@withPermit
+                        val (summaryClient, model) = resolveLiveSummaryModel() ?: return@withPermit
+                        val rawScreen = runCatching { termClient.readTerminal(term.record.address, lines = 30).text }.getOrNull()
+                        val cleaned = cleanScreenLines(rawScreen)
+                        if (cleaned.isEmpty()) return@withPermit
+                        val statusWord = term.record.status?.state ?: term.attention.name.lowercase()
+                        val res = SummaryEngine.summarize(
+                            client = summaryClient,
+                            model = model,
+                            status = statusWord,
+                            title = term.displayName,
+                            screen = cleaned.takeLast(30).joinToString("\n"),
+                            mode = SummaryMode.CARD,
+                        )
+                        if (res.isSuccess) {
+                            cardSummaryCache[term.globalKey] = CachedCardSummary(
+                                signature = sig,
+                                summary = res.summary,
+                                updatedMs = System.currentTimeMillis(),
+                            )
+                            _state.update { s ->
+                                s.copy(cardSummaries = s.cardSummaries + (term.globalKey to res.summary))
+                            }
+                        }
+                    }
+                } finally {
+                    inFlightCardKeys.remove(term.globalKey)
+                }
+            }
+        }
+    }
+
+    private fun scanModelsForHost(
+        hostId: String,
+        hostLabel: String,
+        coreName: String,
+        client: CoreClient,
+        machines: List<MachineInfo>,
+    ) {
+        scope.launch(Dispatchers.IO) {
+            beginModelScan()
+            try {
+                val found = SummaryEngine.scanHostModels(
+                    hostId = hostId,
+                    hostLabel = hostLabel,
+                    coreName = coreName,
+                    client = client,
+                    connectedMachines = machines,
+                )
+                modelsByHost[hostId] = found
+                publishDiscoveredModels()
+                // Cold-start / reconnect hydration: surface any already-waiting (blocked/error/done)
+                // terminals straight into Central Dispatch with AI summaries!
+                hydratePendingTerminalsForHost(hostId, hostLabel, client)
+                if (found.isNotEmpty()) {
+                    ensureRadarSummaries(force = false)
+                }
+            } finally {
+                endModelScan()
+            }
+        }
+    }
+
+    private fun beginModelScan() {
+        activeModelScans.incrementAndGet()
+        _state.update { it.copy(scanningModels = true) }
+    }
+
+    private fun endModelScan() {
+        val remaining = activeModelScans.decrementAndGet().coerceAtLeast(0L)
+        if (remaining == 0L) {
+            _state.update { it.copy(scanningModels = false, lastModelScanMs = System.currentTimeMillis()) }
+        }
+    }
+
+    private fun publishDiscoveredModels() {
+        val orderedHostIds = cachedHosts.map { it.id }
+        val merged = buildList {
+            for (hid in orderedHostIds) {
+                modelsByHost[hid]?.let { addAll(it) }
+            }
+            for ((hid, list) in modelsByHost) {
+                if (hid !in orderedHostIds) addAll(list)
+            }
+        }
+        _state.update { it.copy(discoveredModels = merged) }
+    }
+
+    private fun resolveLiveSummaryModel(): Pair<CoreClient, RemoteModelOption>? {
+        val snap = _state.value
+        val onlineModels = snap.discoveredModels.filter { opt ->
+            val session = sessions[opt.sourceHostId] ?: return@filter false
+            val client = session.currentClient() ?: return@filter false
+            if (client.isClosed) return@filter false
+            if (opt.sourceMachine == null) {
+                true
+            } else {
+                session.snapshot.value.machines.any { it.name == opt.sourceMachine && it.isConnected }
+            }
+        }
+        val picked = SummaryEngine.pickDefaultModel(onlineModels, snap.selectedSummaryModelKey) ?: return null
+        val client = sessions[picked.sourceHostId]?.currentClient() ?: return null
+        return client to picked
+    }
+
+    private fun publishDraftingAgents() {
+        val names = draftingAgentsById.values.distinct()
+        _state.update { it.copy(draftingAgents = names) }
+    }
+
+    // ---- State Aggregation ----
+
+    private fun rebuildSnapshot() {
+        val allHosts = cachedHosts.mapNotNull { cfg -> sessions[cfg.id]?.snapshot?.value }
+
+        val unified = buildList {
+            for (h in allHosts) {
+                val spaceLookup = buildSpaceLookup(h)
+                for (rec in h.terminals) {
+                    if (!rec.isLive) continue
+                    val info = spaceLookup[rec.address]
+                    val spName = info?.first ?: rec.labels["where"].orEmpty()
+                    val spFolder = info?.second?.takeIf { it.isNotBlank() } ?: rec.effectiveCwd
+                    val tbName = info?.third.orEmpty()
+                    add(
+                        UnifiedTerminal(
+                            hostId = h.config.id,
+                            hostLabel = h.config.displayTitle,
+                            hostEndpoint = h.config.endpointLabel,
+                            record = rec,
+                            spaceName = spName.ifBlank {
+                                rec.effectiveCwd.trimEnd('/').substringAfterLast('/').takeIf { it.isNotBlank() && it != "~" }.orEmpty()
+                            },
+                            spaceFolder = spFolder,
+                            tabName = tbName,
+                            isStale = h.isStale,
+                        ),
+                    )
+                }
+            }
+        }.sortedWith(
+            compareBy<UnifiedTerminal> { it.attention.rank }
+                .thenByDescending { it.record.lastActivityMs },
+        )
+
+        _state.update { cur ->
+            val liveByKey = unified.associateBy { it.globalKey }
+
+            // Reverse cross-device sync (Desktop -> Phone):
+            // If an agent was handled on Mac (`herdr.seen >= sourceTurn` -> IDLE) or resumed WORKING,
+            // auto-resolve its pending bubbles seamlessly so mobile never shows stale phantom alerts!
+            val syncedMessages = cur.messages.map { m ->
+                if (m.role != DispatchRole.AGENT || m.isResolved) {
+                    m
+                } else {
+                    val live = liveByKey[m.globalKey]
+                    val att = live?.attention
+                    val seenTurn = live?.record?.labels?.get("herdr.seen")?.toLongOrNull()
+                    val resumedWorking = att == EffectiveAttention.WORKING
+                    val markedSeenOnOtherDevice = !m.manuallyReopened &&
+                        att == EffectiveAttention.IDLE &&
+                        seenTurn != null &&
+                        seenTurn >= m.sourceTurn
+                    if (resumedWorking || markedSeenOnOtherDevice) {
+                        m.copy(isResolved = true)
+                    } else {
+                        m
+                    }
+                }
+            }
+
+            // Reconcile optimistic Pin overrides once herdr-core echoes back matching label state
+            val cleanedPins = if (cur.optimisticPins.isEmpty()) {
+                cur.optimisticPins
+            } else {
+                cur.optimisticPins.filter { (key, desired) ->
+                    val live = liveByKey[key]
+                    live != null && live.record.isPinned != desired
+                }
+            }
+
+            val updatedActive = cur.activeTerminal?.let { act ->
+                val live = liveByKey[act.globalKey]
+                if (live != null) {
+                    // In Desktop Wide mode, mirror desktop resizes cleanly into the local VT grid
+                    if (!act.fitPhoneMode && live.record.cols > 1 && live.record.rows > 1) {
+                        val (curC, curR, _) = act.emulator.metrics()
+                        if (curC != live.record.cols || curR != live.record.rows) {
+                            _terminalFrameTick.value = act.emulator.resize(live.record.cols, live.record.rows)
+                        }
+                    }
+                    act.copy(
+                        title = live.displayName,
+                        subtitle = live.locationLabel,
+                        statusWord = live.record.status?.state,
+                        blockKind = live.record.status?.kind,
+                    )
+                } else {
+                    act
+                }
+            }
+            cur.copy(
+                hosts = allHosts,
+                terminals = unified,
+                messages = syncedMessages,
+                optimisticPins = cleanedPins,
+                activeTerminal = updatedActive,
+            )
+        }
+
+        val snap = _state.value
+        val liveOnline = allHosts.count { it.phase == HostConnectionPhase.CONNECTED }
+        KeepAliveService.sync(appContext, liveOnline, snap.unifiedPendingCount)
+    }
+
+    private fun buildSpaceLookup(host: HostRuntimeSnapshot): Map<String, Triple<String, String, String>> {
+        val map = HashMap<String, Triple<String, String, String>>()
+        for ((_, doc) in host.docsByMachine) {
+            for (sp in doc.spaces) {
+                val spLabel = sp.displayName
+                val spFolder = sp.folder
+                for (tb in sp.tabs) {
+                    for (addr in tb.terminalAddresses) {
+                        map[addr] = Triple(spLabel, spFolder, tb.name)
+                    }
+                }
+            }
+        }
+        return map
+    }
+
+    // ---- Central Dispatch (Telegram-Grade Group Chat State Machine) ----
+
+    private fun handleStatusTransition(
+        hostId: String,
+        hostLabel: String,
+        transition: StatusTransition,
+        client: CoreClient,
+    ) {
+        val rec = transition.current
+        if (!rec.isLive) return
+        val attention = rec.effectiveAttention()
+        val globalKey = "$hostId::${rec.address}"
+
+        // If an agent resumed working in its terminal, any prior pending bubbles from it are naturally resolved!
+        if (attention == EffectiveAttention.WORKING) {
+            _state.update { s ->
+                s.copy(
+                    messages = s.messages.map { m ->
+                        if (m.role == DispatchRole.AGENT && m.globalKey == globalKey && !m.isResolved) {
+                            m.copy(isResolved = true)
+                        } else {
+                            m
+                        }
+                    },
+                )
+            }
+            return
+        }
+
+        if (attention != EffectiveAttention.BLOCKED &&
+            attention != EffectiveAttention.ERROR &&
+            attention != EffectiveAttention.DONE
+        ) {
+            return
+        }
+
+        enqueueAgentReport(hostId, hostLabel, rec, client)
+    }
+
+    private fun hydratePendingTerminalsForHost(hostId: String, hostLabel: String, client: CoreClient) {
+        val snap = sessions[hostId]?.snapshot?.value ?: return
+        val pending = snap.terminals
+            .filter { rec ->
+                rec.isLive && when (rec.effectiveAttention()) {
+                    EffectiveAttention.BLOCKED, EffectiveAttention.ERROR, EffectiveAttention.DONE -> true
+                    else -> false
+                }
+            }
+            .sortedBy { it.lastActivityMs } // oldest -> newest so latest waits at the foot of chat
+        for (rec in pending) {
+            enqueueAgentReport(hostId, hostLabel, rec, client)
+        }
+    }
+
+    private fun enqueueAgentReport(
+        hostId: String,
+        hostLabel: String,
+        rec: TerminalRecord,
+        client: CoreClient,
+    ) {
+        val attention = rec.effectiveAttention()
+        val globalKey = "$hostId::${rec.address}"
+        val word = rec.status?.state ?: attention.name.lowercase()
+        val dedupKey = "$globalKey::${rec.turn}::$word"
+        if (!seenEventKeys.add(dedupKey)) return
+
+        val draftId = "draft-${msgSeq.getAndIncrement()}"
+        draftingAgentsById[draftId] = rec.displayTitle
+        publishDraftingAgents()
+
+        scope.launch(Dispatchers.IO) {
+            try {
+                dispatchSummaryGate.withPermit {
+                    // Pull 40 clean lines for AI summary + 16-line collapsible `原屏`
+                    val screenText = runCatching { client.readTerminal(rec.address, lines = 40).text }.getOrNull()
+                    val cleanedLines = cleanScreenLines(screenText)
+                    val isBlocked = attention == EffectiveAttention.BLOCKED || attention == EffectiveAttention.ERROR
+
+                    // Summary-First Delivery: wait for remote AI summary on model-owning host before notifying chat
+                    val summaryPair = resolveLiveSummaryModel()
+                    val aiResult = if (summaryPair != null && cleanedLines.isNotEmpty()) {
+                        SummaryEngine.summarize(
+                            client = summaryPair.first,
+                            model = summaryPair.second,
+                            status = word,
+                            title = rec.displayTitle,
+                            screen = cleanedLines.takeLast(40).joinToString("\n"),
+                            mode = SummaryMode.CHAT,
+                        )
+                    } else {
+                        null
+                    }
+
+                    // If the agent already resumed working or was marked seen on another device while summarizing, skip phantom alert!
+                    val latestTerm = _state.value.terminals.find { it.globalKey == globalKey }
+                    val latestAttention = latestTerm?.attention
+                    if (latestAttention == EffectiveAttention.WORKING || latestAttention == EffectiveAttention.IDLE) {
+                        return@withPermit
+                    }
+
+                    val reportText = aiResult?.takeIf { it.isSuccess }?.summary
+                        ?: buildConciseReport(rec, cleanedLines, word)
+                    // Hard safety floor: blocked/error is ALWAYS action-required; AI [FYI] only trusted on clean done
+                    val isAction = when {
+                        isBlocked -> true
+                        aiResult != null && aiResult.isSuccess -> aiResult.kind != ChatSummaryKind.FYI
+                        else -> !looksPureFyi(reportText)
+                    }
+
+                    val msg = DispatchMessage(
+                        id = "ag-${msgSeq.getAndIncrement()}-${System.currentTimeMillis()}",
+                        role = DispatchRole.AGENT,
+                        hostId = hostId,
+                        address = rec.address,
+                        globalKey = globalKey,
+                        senderName = rec.displayTitle,
+                        locationLabel = latestTerm?.locationLabel ?: listOfNotNull(rec.machinePrefix ?: hostLabel, rec.labels["where"]).joinToString(" · "),
+                        programName = rec.programName,
+                        text = reportText,
+                        statusWord = word,
+                        blockKind = rec.status?.kind,
+                        isActionRequired = isAction,
+                        isResolved = false,
+                        sourceTurn = rec.turn,
+                        createdMs = System.currentTimeMillis(),
+                        screenPreview = cleanedLines.takeLast(16).joinToString("\n").takeIf { it.isNotBlank() },
+                    )
+                    _state.update { s ->
+                        s.copy(messages = (s.messages + msg).takeLast(MAX_MESSAGES))
+                    }
+                    recordRecent(globalKey)
+                    rebuildSnapshot()
+                    ensureRadarSummaries(force = false)
+                }
+            } finally {
+                draftingAgentsById.remove(draftId)
+                publishDraftingAgents()
+            }
+        }
+    }
+
+    fun setReplyQuote(msg: DispatchMessage?) {
+        _state.update {
+            it.copy(
+                dispatchTargetKey = msg?.globalKey,
+                replyQuote = msg?.let { m ->
+                    ReplyQuote(
+                        messageId = m.id,
+                        globalKey = m.globalKey,
+                        hostId = m.hostId,
+                        address = m.address,
+                        senderName = m.senderName,
+                        previewText = m.text.take(72),
+                    )
+                },
+            )
+        }
+    }
+
+    fun toggleMessageResolved(messageId: String) {
+        val target = _state.value.messages.find { it.id == messageId && it.role == DispatchRole.AGENT } ?: return
+        val nextResolved = !target.isResolved
+        _state.update { s ->
+            s.copy(
+                messages = s.messages.map { m ->
+                    if (m.id == messageId && m.role == DispatchRole.AGENT) {
+                        m.copy(
+                            isResolved = nextResolved,
+                            resolvedByReply = false,
+                            manuallyReopened = !nextResolved,
+                        )
+                    } else {
+                        m
+                    }
+                },
+            )
+        }
+        // Sync cross-device `herdr.seen=<turn>` when user explicitly checks off on phone!
+        if (nextResolved) {
+            _state.value.terminals.find { it.globalKey == target.globalKey }?.let { term ->
+                markTerminalSeen(term)
+            }
+            recordRecent(target.globalKey)
+        }
+        rebuildSnapshot()
+    }
+
+    /**
+     * Resolves a pending terminal directly from the Live Focus Sheet:
+     * resolves any active Dispatch bubbles for it AND writes `herdr.seen=<turn>` back to `hc`.
+     */
+    fun resolveTerminalPending(globalKey: String) {
+        val term = _state.value.terminals.find { it.globalKey == globalKey }
+        _state.update { s ->
+            s.copy(
+                messages = s.messages.map { m ->
+                    if (m.role == DispatchRole.AGENT && m.globalKey == globalKey && !m.isResolved) {
+                        m.copy(isResolved = true, resolvedByReply = false, manuallyReopened = false)
+                    } else {
+                        m
+                    }
+                },
+            )
+        }
+        if (term != null) {
+            markTerminalSeen(term)
+            recordRecent(globalKey)
+        }
+        rebuildSnapshot()
+    }
+
+    /**
+     * Cross-device Pin toggle writing `herdr.pinned=1` / `""` to `herdr-core` with 0ms optimistic UI,
+     * staying 100% compatible with Anytime desktop sidebar Pins.
+     */
+    fun togglePinTerminal(globalKey: String) {
+        val snap = _state.value
+        val term = snap.terminals.find { it.globalKey == globalKey } ?: return
+        val nextPinned = !snap.isTerminalPinned(term)
+        _state.update { s -> s.copy(optimisticPins = s.optimisticPins + (globalKey to nextPinned)) }
+        scope.launch(Dispatchers.IO) {
+            val client = sessions[term.hostId]?.currentClient()
+            val ok = if (client != null) {
+                runCatching {
+                    client.setLabels(term.record.address, mapOf("herdr.pinned" to if (nextPinned) "1" else ""))
+                }.isSuccess
+            } else {
+                false
+            }
+            if (!ok) {
+                _state.update { s -> s.copy(optimisticPins = s.optimisticPins - globalKey) }
+                flashToast("置顶同步失败，请检查设备连接")
+            }
+        }
+    }
+
+    fun promoteFyiToAction(messageId: String) {
+        _state.update { s ->
+            s.copy(
+                messages = s.messages.map { m ->
+                    if (m.id == messageId && m.role == DispatchRole.AGENT) {
+                        m.copy(isActionRequired = true, isResolved = false)
+                    } else {
+                        m
+                    }
+                },
+            )
+        }
+        rebuildSnapshot()
+    }
+
+    /** Pure browsing: expanding `原屏` NEVER alters message pending/resolved state! */
+    fun toggleScreenPreview(messageId: String) {
+        val target = _state.value.messages.find { it.id == messageId } ?: return
+        val nextExpanded = !target.screenExpanded
+        val needFetch = nextExpanded && target.screenPreview.isNullOrBlank()
+        _state.update { s ->
+            s.copy(
+                messages = s.messages.map { m ->
+                    if (m.id == messageId) m.copy(screenExpanded = nextExpanded, screenLoading = needFetch) else m
+                },
+            )
+        }
+        if (needFetch) {
+            scope.launch(Dispatchers.IO) {
+                val client = sessions[target.hostId]?.currentClient()
+                val text = if (client != null) {
+                    runCatching { client.readTerminal(target.address, lines = 16).text }
+                        .map { cleanScreenLines(it).takeLast(16).joinToString("\n") }
+                        .getOrElse { "(读取失败: ${it.message})" }
+                } else {
+                    "(节点未连接)"
+                }
+                _state.update { s ->
+                    s.copy(
+                        messages = s.messages.map { m ->
+                            if (m.id == messageId) {
+                                m.copy(screenPreview = text.ifBlank { "(无屏幕输出)" }, screenLoading = false)
+                            } else {
+                                m
+                            }
+                        },
+                    )
+                }
+            }
+        }
+    }
+
+    fun clearMessages() {
+        _state.update { it.copy(messages = emptyList(), replyQuote = null) }
+        rebuildSnapshot()
+    }
+
+    /**
+     * 0ms optimistic `@Agent` dispatch reply:
+     * - Immediately appends user bubble and marks target's pending bubbles as resolved
+     * - Sends at-most-once via `terminal.send` (force=true when blocked)
+     * - Cleanly rolls back resolution state on delivery failure
+     */
+    fun sendDispatchReply(target: UnifiedTerminal, rawBody: String) {
+        val body = rawBody.trim()
+        if (body.isEmpty()) return
+        val quote = _state.value.replyQuote
+        val userMsgId = "usr-${msgSeq.getAndIncrement()}-${System.currentTimeMillis()}"
+
+        // Snapshot prior resolved states for clean failure rollback
+        val rollbackMap = _state.value.messages
+            .filter { it.role == DispatchRole.AGENT && it.globalKey == target.globalKey && !it.isResolved }
+            .associate { it.id to (it.isResolved to it.resolvedByReply) }
+
+        val userMsg = DispatchMessage(
+            id = userMsgId,
+            role = DispatchRole.USER,
+            hostId = target.hostId,
+            address = target.record.address,
+            globalKey = target.globalKey,
+            senderName = "我",
+            locationLabel = "",
+            programName = "user",
+            text = body,
+            quoteName = quote?.senderName,
+            quoteText = quote?.previewText,
+            deliveryState = DeliveryState.SENDING,
+            targetNames = listOf(target.displayName),
+            createdMs = System.currentTimeMillis(),
+        )
+
+        _state.update { s ->
+            val resolvedMsgs = s.messages.map { m ->
+                if (m.id in rollbackMap || (quote != null && m.id == quote.messageId)) {
+                    m.copy(isResolved = true, resolvedByReply = true)
+                } else {
+                    m
+                }
+            }
+            s.copy(
+                messages = (resolvedMsgs + userMsg).takeLast(MAX_MESSAGES),
+                replyQuote = null,
+            )
+        }
+        recordRecent(target.globalKey)
+
+        scope.launch(Dispatchers.IO) {
+            val client = sessions[target.hostId]?.currentClient()
+            val sendRes = if (client == null) {
+                Result.failure(IllegalStateException("节点未连接"))
+            } else {
+                val force = target.attention == EffectiveAttention.BLOCKED || target.attention == EffectiveAttention.ERROR
+                runCatching { client.sendText(target.record.address, body, force = force) }
+            }
+
+            if (sendRes.isSuccess) {
+                // Replying means handled: sync `herdr.seen=<turn>` across desktop & phone!
+                markTerminalSeen(target)
+                _state.update { s ->
+                    s.copy(
+                        messages = s.messages.map { m ->
+                            if (m.id == userMsgId) m.copy(deliveryState = DeliveryState.SENT) else m
+                        },
+                    )
+                }
+            } else {
+                val errMsg = sendRes.exceptionOrNull()?.message ?: "发送失败"
+                _state.update { s ->
+                    s.copy(
+                        messages = s.messages.map { m ->
+                            when {
+                                m.id == userMsgId -> m.copy(deliveryState = DeliveryState.FAILED, errorText = errMsg)
+                                m.id in rollbackMap -> {
+                                    val (prevRes, prevRep) = rollbackMap.getValue(m.id)
+                                    m.copy(isResolved = prevRes, resolvedByReply = prevRep)
+                                }
+                                else -> m
+                            }
+                        },
+                    )
+                }
+                flashToast("发送失败：$errMsg")
+            }
+            rebuildSnapshot()
+        }
+    }
+
+    // ---- Live 120Hz Interactive Terminal Controller ----
+
+    fun openTerminal(globalKey: String, cols: Int = 60, rows: Int = 28) {
+        val term = _state.value.terminals.find { it.globalKey == globalKey } ?: return
+        detachActiveTerminal()
+        recordRecent(globalKey)
+
+        val fitMode = _state.value.fitPhoneOnOpen
+        val initCols = if (fitMode) cols.coerceIn(30, 200) else term.record.cols.coerceIn(40, 240)
+        val initRows = if (fitMode) rows.coerceIn(12, 90) else term.record.rows.coerceIn(16, 120)
+        val emulator = VtEmulator(initialCols = initCols, initialRows = initRows)
+
+        _state.update {
+            it.copy(
+                activeTerminal = ActiveTerminalUi(
+                    globalKey = globalKey,
+                    hostId = term.hostId,
+                    address = term.record.address,
+                    title = term.displayName,
+                    subtitle = term.locationLabel,
+                    statusWord = term.record.status?.state,
+                    blockKind = term.record.status?.kind,
+                    emulator = emulator,
+                    isConnected = false,
+                    isConnecting = true,
+                    fitPhoneMode = fitMode,
+                ),
+            )
+        }
+
+        // Per Minimum Mental Model ("跳转不代表已处理"): peeking at a terminal records Recent
+        // but does NOT prematurely clear `herdr.seen` until user replies or checks off.
+        launchAttachStream(term, emulator, fitMode, initCols, initRows)
+    }
+
+    private fun launchAttachStream(
+        term: UnifiedTerminal,
+        emulator: VtEmulator,
+        fitMode: Boolean,
+        reqCols: Int,
+        reqRows: Int,
+    ) {
+        activeAttachJob?.cancel()
+        activeAttachJob = scope.launch(Dispatchers.IO) {
+            val client = sessions[term.hostId]?.currentClient()
+            if (client == null) {
+                _state.update { s ->
+                    s.copy(activeTerminal = s.activeTerminal?.copy(isConnecting = false, errorMessage = "当前节点未连接"))
+                }
+                return@launch
+            }
+            try {
+                val dark = _state.value.darkTheme
+                val facts = DisplayFacts(
+                    fg = if (dark) "#dce0e6" else "#3d4652",
+                    bg = if (dark) "#111317" else "#fbf8f2",
+                    cursor = if (dark) "#d8dfec" else "#2f8fa6",
+                )
+                val attached = client.attachTerminal(
+                    address = term.record.address,
+                    cols = if (fitMode) reqCols else 0,
+                    rows = if (fitMode) reqRows else 0,
+                    observe = false,
+                    resumed = !fitMode, // Desktop Wide mode: non-intrusive, never steals Mac split size!
+                    history = 400,
+                    display = if (fitMode) facts else null,
+                )
+                activeAttachClient = client
+                activeAttachChannel = attached.channel
+                if (!fitMode && attached.terminal.cols > 1 && attached.terminal.rows > 1) {
+                    _terminalFrameTick.value = emulator.resize(attached.terminal.cols, attached.terminal.rows)
+                }
+                _state.update { s ->
+                    s.copy(activeTerminal = s.activeTerminal?.copy(isConnected = true, isConnecting = false, errorMessage = null))
+                }
+                if (fitMode) client.sendFocus(attached.channel, true)
+
+                var uncredited = 0
+                for (ev in attached.stream) {
+                    when (ev) {
+                        is StreamEvent.Data -> {
+                            val gen = emulator.feed(ev.bytes)
+                            _terminalFrameTick.value = gen
+                            uncredited += ev.bytes.size
+                            if (uncredited >= 8_192 || ev.bytes.size < 4_096) {
+                                client.sendCredit(attached.channel, uncredited)
+                                uncredited = 0
+                            }
+                        }
+                        is StreamEvent.Closed -> {
+                            _state.update { s ->
+                                s.copy(activeTerminal = s.activeTerminal?.copy(isConnected = false, errorMessage = "终端进程已结束"))
+                            }
+                            break
+                        }
+                        StreamEvent.Lost -> {
+                            _state.update { s ->
+                                s.copy(activeTerminal = s.activeTerminal?.copy(isConnected = false, errorMessage = "SSH 连接断开，正在重连…"))
+                            }
+                            break
+                        }
+                    }
+                }
+            } catch (t: Throwable) {
+                _state.update { s ->
+                    s.copy(activeTerminal = s.activeTerminal?.copy(isConnecting = false, isConnected = false, errorMessage = t.message ?: "附加失败"))
+                }
+            }
+        }
+    }
+
+    fun resizeActiveTerminal(cols: Int, rows: Int) {
+        val act = _state.value.activeTerminal ?: return
+        if (!act.fitPhoneMode) return
+        val c = cols.coerceIn(28, 220)
+        val r = rows.coerceIn(10, 120)
+        val (curC, curR, _) = act.emulator.metrics()
+        if (curC == c && curR == r) return
+        val gen = act.emulator.resize(c, r)
+        _terminalFrameTick.value = gen
+        val ch = activeAttachChannel
+        val client = activeAttachClient
+        if (ch != null && client != null && !client.isClosed) {
+            client.sendResize(ch, c, r)
+        }
+    }
+
+    /**
+     * Switches cleanly between:
+     * - `fitPhone = true` ("适配"): sends RESIZE + FOCUS 1 so remote TUI reflows cleanly to phone columns
+     * - `fitPhone = false` ("宽屏"): cleanly detaches & reattaches with `resumed=true, cols=0, rows=0`
+     *   so `herdr-core` hands size ownership back to desktop immediately and repaints wide desktop layout!
+     */
+    fun setFitPhoneMode(fitPhone: Boolean, phoneCols: Int, phoneRows: Int) {
+        val act = _state.value.activeTerminal ?: return
+        if (act.fitPhoneMode == fitPhone) return
+        setFitPhoneOnOpen(fitPhone)
+
+        _state.update { s ->
+            s.copy(activeTerminal = s.activeTerminal?.copy(fitPhoneMode = fitPhone))
+        }
+
+        if (fitPhone) {
+            val c = phoneCols.coerceIn(30, 200)
+            val r = phoneRows.coerceIn(12, 90)
+            _terminalFrameTick.value = act.emulator.resize(c, r)
+            val ch = activeAttachChannel
+            val client = activeAttachClient
+            if (ch != null && client != null && !client.isClosed) {
+                client.sendResize(ch, c, r)
+                client.sendFocus(ch, true)
+            }
+            flashToast("适配屏幕 · ${c}×${r}")
+        } else {
+            // Release size ownership cleanly back to desktop, then reattach non-intrusively!
+            val term = _state.value.terminals.find { it.globalKey == act.globalKey } ?: return
+            val oldCh = activeAttachChannel
+            val oldClient = activeAttachClient
+            activeAttachJob?.cancel()
+            activeAttachChannel = null
+            activeAttachClient = null
+            if (oldCh != null && oldClient != null && !oldClient.isClosed) {
+                oldClient.sendFocus(oldCh, false)
+                oldClient.detachStream(oldCh)
+            }
+            _state.update { s ->
+                s.copy(activeTerminal = s.activeTerminal?.copy(isConnecting = true))
+            }
+            scope.launch(Dispatchers.IO) {
+                delay(80L)
+                if (_state.value.activeTerminal?.globalKey == act.globalKey &&
+                    _state.value.activeTerminal?.fitPhoneMode == false
+                ) {
+                    launchAttachStream(term, act.emulator, fitMode = false, reqCols = 0, reqRows = 0)
+                }
+            }
+            flashToast("桌面宽屏 · 双指缩放 / 自由拖拽")
+        }
+    }
+
+    fun sendTerminalText(text: String, ctrlHeld: Boolean = false) {
+        val act = _state.value.activeTerminal ?: return
+        val snap = act.emulator.snapshot()
+        val bytes = VtKeyEncoder.encodeText(text, ctrlHeld = ctrlHeld, bracketedPaste = snap.bracketedPasteMode)
+        sendTerminalRawBytes(bytes)
+    }
+
+    fun sendTerminalSpecialKey(key: SpecialKey) {
+        val act = _state.value.activeTerminal ?: return
+        val snap = act.emulator.snapshot()
+        val bytes = VtKeyEncoder.encodeSpecial(key, appCursor = snap.appCursorMode)
+        sendTerminalRawBytes(bytes)
+    }
+
+    private fun sendTerminalRawBytes(bytes: ByteArray) {
+        if (bytes.isEmpty()) return
+        val ch = activeAttachChannel ?: return
+        val client = activeAttachClient ?: return
+        client.sendStreamInput(ch, bytes)
+    }
+
+    fun interruptActiveTerminal() {
+        val act = _state.value.activeTerminal ?: return
+        scope.launch(Dispatchers.IO) {
+            val client = sessions[act.hostId]?.currentClient() ?: return@launch
+            runCatching { client.interruptTerminal(act.address) }
+                .onSuccess { flashToast("已发送中断信号") }
+                .onFailure { flashToast("中断失败: ${it.message}") }
+        }
+    }
+
+    fun interruptTerminal(globalKey: String) {
+        val term = _state.value.terminals.find { it.globalKey == globalKey } ?: return
+        scope.launch(Dispatchers.IO) {
+            val client = sessions[term.hostId]?.currentClient() ?: return@launch
+            runCatching { client.interruptTerminal(term.record.address) }
+                .onSuccess { flashToast("已向 ${term.displayName} 发送 Ctrl+C") }
+                .onFailure { flashToast("中断失败: ${it.message}") }
+        }
+    }
+
+    fun killTerminal(globalKey: String) {
+        val term = _state.value.terminals.find { it.globalKey == globalKey } ?: return
+        scope.launch(Dispatchers.IO) {
+            val client = sessions[term.hostId]?.currentClient() ?: return@launch
+            runCatching { client.killTerminal(term.record.address) }
+                .onSuccess {
+                    if (_state.value.activeTerminal?.globalKey == globalKey) detachActiveTerminal()
+                    flashToast("已结束 ${term.displayName}")
+                }
+                .onFailure { flashToast("结束失败: ${it.message}") }
+        }
+    }
+
+    fun spawnShellOnHost(hostId: String, onMachine: String? = null, cwd: String? = null) {
+        scope.launch(Dispatchers.IO) {
+            val client = sessions[hostId]?.currentClient()
+            if (client == null) {
+                flashToast("节点未连接")
+                return@launch
+            }
+            val cleanCwd = cwd?.trim()?.takeIf { it.isNotBlank() && it != "~" }
+            runCatching { client.runTerminal(cwd = cleanCwd, onMachine = onMachine, keep = true) }
+                .onSuccess { rec ->
+                    delay(120L)
+                    openTerminal("$hostId::${rec.address}")
+                }
+                .onFailure { flashToast("新建终端失败: ${it.message}") }
+        }
+    }
+
+    fun detachActiveTerminal() {
+        activeAttachJob?.cancel()
+        activeAttachJob = null
+        val ch = activeAttachChannel
+        val client = activeAttachClient
+        activeAttachChannel = null
+        activeAttachClient = null
+        if (ch != null && client != null && !client.isClosed) {
+            client.sendFocus(ch, false)
+            client.detachStream(ch)
+        }
+        _state.update { it.copy(activeTerminal = null) }
+    }
+
+    private fun markTerminalSeen(term: UnifiedTerminal) {
+        if (!term.record.reported) return
+        val seen = term.record.labels["herdr.seen"]?.toLongOrNull()
+        if (seen != null && seen >= term.record.turn) return
+        scope.launch(Dispatchers.IO) {
+            val client = sessions[term.hostId]?.currentClient() ?: return@launch
+            runCatching {
+                client.setLabels(term.record.address, mapOf("herdr.seen" to term.record.turn.toString()))
+            }
+        }
+    }
+
+    private fun recordRecent(globalKey: String) {
+        _state.update { s ->
+            val next = (listOf(globalKey) + s.recentKeys.filterNot { it == globalKey }).take(12)
+            s.copy(recentKeys = next)
+        }
+    }
+
+    companion object {
+        private const val MAX_MESSAGES = 120
+        private const val MAX_RADAR_SUMMARIES = 12
+        private const val WORKING_SUMMARY_COOLDOWN_MS = 25_000L
+        private const val AUTO_UPDATE_INTERVAL_MS = 6L * 60L * 60L * 1000L
+
+        private fun cleanScreenLines(raw: String?): List<String> {
+            if (raw.isNullOrBlank()) return emptyList()
+            return raw
+                .replace(Regex("\u001B\\][^\u0007\u001B]*(?:\u0007|\u001B\\\\)"), "")
+                .replace(Regex("\u001B\\[[0-?]*[ -/]*[@-~]"), "")
+                .replace("\r", "")
+                .split('\n')
+                .map { it.trimEnd() }
+                .filter { line ->
+                    val t = line.trim()
+                    t.isNotEmpty() && !t.startsWith("[hc] incomplete:") && !Regex("^[─━═\\-_=·•\\s]{4,}$").matches(t)
+                }
+        }
+
+        private fun buildConciseReport(rec: TerminalRecord, lines: List<String>, word: String): String {
+            val msg = rec.status?.msg?.trim().orEmpty()
+            if (msg.isNotBlank()) return msg
+            val tail = lines.asReversed().firstOrNull { it.trim().length >= 4 }?.trim()
+            if (!tail.isNullOrBlank()) return if (tail.length > 110) "${tail.take(109)}…" else tail
+            return when (word.lowercase()) {
+                "blocked" -> if (rec.status?.kind == "permission") "等待你的权限审批" else "等待你的确认或输入"
+                "error" -> "执行出现异常，请检查终端"
+                else -> "本轮任务已完成"
+            }
+        }
+
+        private fun looksPureFyi(text: String): Boolean {
+            val t = text.lowercase()
+            val needsAction = listOf("?", "？", "等待", "审批", "确认", "失败", "error", "failed", "approve", "是否")
+                .any { it in t }
+            return !needsAction && (t.contains("巡检") || t.contains("已推送") || t.contains("无异常"))
+        }
+    }
+}

@@ -1,0 +1,761 @@
+package dev.anywhere.core.vt
+
+/**
+ * Lightweight immutable slice of ONLY the rows visible inside the 2D camera viewport.
+ * Enables O(1) sub-pixel scrolling across 5,000+ scrollback lines without cloning the full screen.
+ */
+class VtViewportSlice(
+    val generation: Long,
+    val cols: Int,
+    val screenRows: Int,
+    val scrollbackSize: Int,
+    val totalLines: Int,
+    val firstVirtualRow: Int,
+    val lines: Array<VtRow>,
+    val cursorVirtualRow: Int,
+    val cursorCol: Int,
+    val cursorVisible: Boolean,
+    val isAlternateScreen: Boolean,
+    val title: String,
+    val appCursorMode: Boolean,
+    val bracketedPasteMode: Boolean,
+)
+
+/**
+ * High-performance streaming VT100 / xterm / 24-bit TrueColor terminal emulator.
+ *
+ * Designed specifically for `herdr-core` binary attach streams:
+ * - Streaming UTF-8 decoder across arbitrary 16 KiB frame boundaries
+ * - Full support for `0x18` CAN + `ESC[!p` DECSTR first-paint and mid-stream repaints
+ * - O(1) circular ring scrollback buffer (5,000 rows) + alternate screen (`?1049h/l`)
+ * - 16 / 256 / 24-bit RGB SGR colors, wide CJK cells, scroll regions (`DECSTBM`), OSC 0/2 title
+ * - Cleanly absorbs OSC 7501 & DCS/APC sequences without leaking artifacts
+ */
+class VtEmulator(
+    initialCols: Int = 80,
+    initialRows: Int = 24,
+    private val maxScrollback: Int = 5_000,
+) {
+    private val lock = Any()
+
+    private var cols: Int = initialCols.coerceAtLeast(2)
+    private var rows: Int = initialRows.coerceAtLeast(2)
+
+    private var mainGrid = Array(rows) { VtRow(cols) }
+    private var altGrid = Array(rows) { VtRow(cols) }
+
+    // O(1) circular ring buffer for scrollback history
+    private val sbCapacity: Int = maxScrollback.coerceAtLeast(0)
+    private val sbRing: Array<VtRow?> = arrayOfNulls(sbCapacity.coerceAtLeast(1))
+    private var sbHead: Int = 0
+    private var sbCount: Int = 0
+    private var usingAlt: Boolean = false
+
+    private var curRow: Int = 0
+    private var curCol: Int = 0
+    private var pendingWrap: Boolean = false
+    private var savedMainRow: Int = 0
+    private var savedMainCol: Int = 0
+    private var savedRow: Int = 0
+    private var savedCol: Int = 0
+
+    private var scrollTop: Int = 0
+    private var scrollBottom: Int = rows - 1
+
+    private var curFg: Int = TerminalPalette.COLOR_DEFAULT
+    private var curBg: Int = TerminalPalette.COLOR_DEFAULT
+    private var curAttrs: Int = 0
+
+    private var cursorVisible: Boolean = true
+    private var appCursorMode: Boolean = false
+    private var bracketedPasteMode: Boolean = false
+    private var autoWrapMode: Boolean = true
+    private var windowTitle: String = ""
+
+    private var generation: Long = 1L
+
+    // Streaming UTF-8 state
+    private var utf8Cp: Int = 0
+    private var utf8Remaining: Int = 0
+
+    // Escape parser state
+    private enum class ParseState {
+        GROUND, ESC, ESC_INTERMEDIATE, CSI_ENTRY, OSC_STRING, OSC_ESC, IGNORE_ST, IGNORE_ST_ESC
+    }
+
+    private var state: ParseState = ParseState.GROUND
+    private var escIntermediate: Char = '\u0000'
+    private val csiBuf = StringBuilder(64)
+    private val oscBuf = StringBuilder(128)
+
+    private val grid: Array<VtRow> get() = if (usingAlt) altGrid else mainGrid
+
+    fun feed(bytes: ByteArray, offset: Int = 0, length: Int = bytes.size): Long = synchronized(lock) {
+        val end = (offset + length).coerceAtMost(bytes.size)
+        for (i in offset until end) {
+            processByte(bytes[i].toInt() and 0xFF)
+        }
+        generation++
+        generation
+    }
+
+    fun resize(newCols: Int, newRows: Int): Long = synchronized(lock) {
+        val c = newCols.coerceIn(2, 500)
+        val r = newRows.coerceIn(2, 300)
+        if (c == cols && r == rows) return generation
+
+        mainGrid = resizeGrid(mainGrid, c, r, pushToScrollback = !usingAlt)
+        altGrid = resizeGrid(altGrid, c, r, pushToScrollback = false)
+        cols = c
+        rows = r
+        scrollTop = 0
+        scrollBottom = rows - 1
+        curRow = curRow.coerceIn(0, rows - 1)
+        curCol = curCol.coerceIn(0, cols - 1)
+        pendingWrap = false
+        generation++
+        generation
+    }
+
+    fun resetSoft(): Long = synchronized(lock) {
+        softResetInternal()
+        generation++
+        generation
+    }
+
+    fun currentGeneration(): Long = synchronized(lock) { generation }
+
+    fun snapshot(requestedScrollOffset: Int = 0): VtSnapshot = synchronized(lock) {
+        val sbSize = if (usingAlt) 0 else sbCount
+        val clampedOffset = if (usingAlt) 0 else requestedScrollOffset.coerceIn(0, sbSize)
+        val activeGrid = grid
+        val visible = Array(rows) { rowIdx ->
+            if (clampedOffset == 0) {
+                activeGrid[rowIdx].copyOf()
+            } else {
+                val virtualIdx = sbSize - clampedOffset + rowIdx
+                if (virtualIdx < sbSize) {
+                    scrollbackAt(virtualIdx).copyOf()
+                } else {
+                    activeGrid[virtualIdx - sbSize].copyOf()
+                }
+            }
+        }
+        VtSnapshot(
+            generation = generation,
+            cols = cols,
+            rows = rows,
+            lines = visible,
+            cursorRow = curRow,
+            cursorCol = curCol,
+            cursorVisible = cursorVisible && clampedOffset == 0,
+            isAlternateScreen = usingAlt,
+            scrollbackSize = sbSize,
+            scrollOffset = clampedOffset,
+            title = windowTitle,
+            appCursorMode = appCursorMode,
+            bracketedPasteMode = bracketedPasteMode,
+        )
+    }
+
+    /**
+     * O(1)-indexed viewport slice for sub-pixel 2D camera rendering at 120Hz.
+     * Returns only `[firstRow .. firstRow + count)` cloned rows.
+     */
+    fun readViewport(requestedFirstVirtualRow: Int, requestedCount: Int): VtViewportSlice = synchronized(lock) {
+        val sbSize = if (usingAlt) 0 else sbCount
+        val total = sbSize + rows
+        val start = requestedFirstVirtualRow.coerceIn(0, (total - 1).coerceAtLeast(0))
+        val count = requestedCount.coerceIn(0, total - start)
+        val activeGrid = grid
+        val slice = Array(count) { i ->
+            val vIdx = start + i
+            if (vIdx < sbSize) {
+                scrollbackAt(vIdx).copyOf()
+            } else {
+                activeGrid[(vIdx - sbSize).coerceIn(0, rows - 1)].copyOf()
+            }
+        }
+        VtViewportSlice(
+            generation = generation,
+            cols = cols,
+            screenRows = rows,
+            scrollbackSize = sbSize,
+            totalLines = total,
+            firstVirtualRow = start,
+            lines = slice,
+            cursorVirtualRow = sbSize + curRow,
+            cursorCol = curCol,
+            cursorVisible = cursorVisible,
+            isAlternateScreen = usingAlt,
+            title = windowTitle,
+            appCursorMode = appCursorMode,
+            bracketedPasteMode = bracketedPasteMode,
+        )
+    }
+
+    fun metrics(): Triple<Int, Int, Int> = synchronized(lock) {
+        Triple(cols, rows, if (usingAlt) 0 else sbCount)
+    }
+
+    fun dumpVisibleText(): String = synchronized(lock) {
+        grid.joinToString("\n") { it.toPlainString() }.trimEnd()
+    }
+
+    private fun scrollbackAt(index: Int): VtRow {
+        if (index !in 0 until sbCount) return VtRow(cols)
+        val ringIdx = (sbHead + index) % sbCapacity
+        return sbRing[ringIdx] ?: VtRow(cols)
+    }
+
+    private fun clearScrollback() {
+        for (i in 0 until sbCount) {
+            sbRing[(sbHead + i) % sbCapacity] = null
+        }
+        sbHead = 0
+        sbCount = 0
+    }
+
+    private fun resizeGrid(old: Array<VtRow>, newCols: Int, newRows: Int, pushToScrollback: Boolean): Array<VtRow> {
+        val oldRows = old.size
+        val resized = Array(newRows) { VtRow(newCols) }
+        if (newRows >= oldRows) {
+            for (r in 0 until oldRows) {
+                old[r].resize(newCols)
+                resized[r] = old[r]
+            }
+        } else {
+            val overflow = (curRow - (newRows - 1)).coerceAtLeast(0).coerceAtMost(oldRows - newRows)
+            if (pushToScrollback && overflow > 0) {
+                for (r in 0 until overflow) pushScrollback(old[r].copyOf())
+            }
+            for (r in 0 until newRows) {
+                val src = old[r + overflow]
+                src.resize(newCols)
+                resized[r] = src
+            }
+            if (pushToScrollback) curRow = (curRow - overflow).coerceIn(0, newRows - 1)
+        }
+        return resized
+    }
+
+    private fun processByte(b: Int) {
+        // CAN (0x18) / SUB (0x1A) abort any half-parsed escape sequence (used by hc 0.1.16+ first-paint)
+        if (b == 0x18 || b == 0x1A) {
+            state = ParseState.GROUND
+            utf8Remaining = 0
+            csiBuf.setLength(0)
+            oscBuf.setLength(0)
+            return
+        }
+
+        if (state == ParseState.GROUND && utf8Remaining > 0) {
+            if ((b and 0xC0) == 0x80) {
+                utf8Cp = (utf8Cp shl 6) or (b and 0x3F)
+                utf8Remaining--
+                if (utf8Remaining == 0) {
+                    putCodePoint(utf8Cp)
+                }
+                return
+            } else {
+                // Invalid continuation byte: emit replacement & reprocess byte
+                utf8Remaining = 0
+                putCodePoint(0xFFFD)
+            }
+        }
+
+        when (state) {
+            ParseState.GROUND -> processGround(b)
+            ParseState.ESC -> processEsc(b)
+            ParseState.ESC_INTERMEDIATE -> processEscIntermediate(b)
+            ParseState.CSI_ENTRY -> processCsi(b)
+            ParseState.OSC_STRING -> processOsc(b)
+            ParseState.OSC_ESC -> {
+                if (b == '\\'.code) {
+                    finishOsc()
+                    state = ParseState.GROUND
+                } else {
+                    oscBuf.append('\u001B')
+                    state = ParseState.OSC_STRING
+                    processOsc(b)
+                }
+            }
+            ParseState.IGNORE_ST -> {
+                if (b == 0x1B) state = ParseState.IGNORE_ST_ESC
+            }
+            ParseState.IGNORE_ST_ESC -> {
+                state = if (b == '\\'.code) ParseState.GROUND else ParseState.IGNORE_ST
+            }
+        }
+    }
+
+    private fun processGround(b: Int) {
+        when {
+            b == 0x1B -> {
+                state = ParseState.ESC
+                escIntermediate = '\u0000'
+            }
+            b == 0x07 -> { /* BEL */ }
+            b == 0x08 -> { // BS
+                pendingWrap = false
+                if (curCol > 0) curCol--
+            }
+            b == 0x09 -> { // TAB
+                pendingWrap = false
+                curCol = ((curCol / 8) + 1) * 8
+                if (curCol >= cols) curCol = cols - 1
+            }
+            b == 0x0A || b == 0x0B || b == 0x0C -> lineFeed()
+            b == 0x0D -> {
+                pendingWrap = false
+                curCol = 0
+            }
+            b < 0x20 || b == 0x7F -> { /* ignore other C0 */ }
+            b < 0x80 -> putCodePoint(b)
+            (b and 0xE0) == 0xC0 -> {
+                utf8Cp = b and 0x1F
+                utf8Remaining = 1
+            }
+            (b and 0xF0) == 0xE0 -> {
+                utf8Cp = b and 0x0F
+                utf8Remaining = 2
+            }
+            (b and 0xF8) == 0xF0 -> {
+                utf8Cp = b and 0x07
+                utf8Remaining = 3
+            }
+            else -> putCodePoint(0xFFFD)
+        }
+    }
+
+    private fun processEsc(b: Int) {
+        when (b) {
+            '['.code -> {
+                csiBuf.setLength(0)
+                state = ParseState.CSI_ENTRY
+            }
+            ']'.code -> {
+                oscBuf.setLength(0)
+                state = ParseState.OSC_STRING
+            }
+            'P'.code, '_'.code, '^'.code, 'X'.code -> {
+                // DCS, APC, PM, SOS -> ignore until ST
+                state = ParseState.IGNORE_ST
+            }
+            '7'.code -> {
+                savedRow = curRow
+                savedCol = curCol
+                state = ParseState.GROUND
+            }
+            '8'.code -> {
+                curRow = savedRow.coerceIn(0, rows - 1)
+                curCol = savedCol.coerceIn(0, cols - 1)
+                pendingWrap = false
+                state = ParseState.GROUND
+            }
+            'D'.code -> {
+                lineFeed()
+                state = ParseState.GROUND
+            }
+            'E'.code -> {
+                curCol = 0
+                lineFeed()
+                state = ParseState.GROUND
+            }
+            'M'.code -> {
+                reverseIndex()
+                state = ParseState.GROUND
+            }
+            'c'.code -> {
+                hardResetInternal()
+                state = ParseState.GROUND
+            }
+            '('.code, ')'.code, '*'.code, '+'.code, '#'.code, ' '.code -> {
+                escIntermediate = b.toChar()
+                state = ParseState.ESC_INTERMEDIATE
+            }
+            else -> state = ParseState.GROUND
+        }
+    }
+
+    private fun processEscIntermediate(b: Int) {
+        if (b in 0x20..0x2F) return
+        state = ParseState.GROUND
+    }
+
+    private fun processCsi(b: Int) {
+        when {
+            b == 0x1B -> {
+                state = ParseState.ESC
+            }
+            b in 0x00..0x1F -> {
+                // Execute C0 inline inside CSI
+                when (b) {
+                    0x08 -> if (curCol > 0) curCol--
+                    0x0A, 0x0B, 0x0C -> lineFeed()
+                    0x0D -> curCol = 0
+                }
+            }
+            b in 0x40..0x7E -> {
+                executeCsi(csiBuf.toString(), b.toChar())
+                csiBuf.setLength(0)
+                state = ParseState.GROUND
+            }
+            else -> {
+                if (csiBuf.length < 256) csiBuf.append(b.toChar())
+            }
+        }
+    }
+
+    private fun processOsc(b: Int) {
+        when (b) {
+            0x07 -> {
+                finishOsc()
+                state = ParseState.GROUND
+            }
+            0x1B -> state = ParseState.OSC_ESC
+            else -> if (oscBuf.length < 4096) oscBuf.append(b.toChar())
+        }
+    }
+
+    private fun finishOsc() {
+        val raw = oscBuf.toString()
+        oscBuf.setLength(0)
+        val sep = raw.indexOf(';')
+        if (sep <= 0) return
+        val code = raw.substring(0, sep)
+        if (code == "0" || code == "2") {
+            windowTitle = raw.substring(sep + 1).trim()
+        }
+    }
+
+    private fun putCodePoint(cp: Int) {
+        val w = CharWidth.wcwidth(cp)
+        if (w == 0) return
+
+        if (pendingWrap) {
+            if (autoWrapMode) {
+                grid[curRow].wrapped = true
+                curCol = 0
+                lineFeed()
+            }
+            pendingWrap = false
+        }
+
+        if (w == 2 && curCol == cols - 1) {
+            if (autoWrapMode) {
+                grid[curRow].setCell(curCol, ' '.code, curFg, curBg, 0)
+                grid[curRow].wrapped = true
+                curCol = 0
+                lineFeed()
+            } else {
+                return
+            }
+        }
+
+        val row = grid[curRow]
+        // Clear orphaned half if overwriting a previous wide char
+        if ((row.attrs[curCol] and CellAttr.WIDE_CONT) != 0 && curCol > 0) {
+            row.setCell(curCol - 1, ' '.code, curFg, curBg, 0)
+        }
+        if ((row.attrs[curCol] and CellAttr.WIDE) != 0 && curCol + 1 < cols) {
+            row.setCell(curCol + 1, ' '.code, curFg, curBg, 0)
+        }
+
+        if (w == 2) {
+            row.setCell(curCol, cp, curFg, curBg, curAttrs or CellAttr.WIDE)
+            if (curCol + 1 < cols) {
+                if ((row.attrs[curCol + 1] and CellAttr.WIDE) != 0 && curCol + 2 < cols) {
+                    row.setCell(curCol + 2, ' '.code, curFg, curBg, 0)
+                }
+                row.setCell(curCol + 1, ' '.code, curFg, curBg, curAttrs or CellAttr.WIDE_CONT)
+            }
+            if (curCol + 2 >= cols) {
+                curCol = cols - 1
+                pendingWrap = true
+            } else {
+                curCol += 2
+            }
+        } else {
+            row.setCell(curCol, cp, curFg, curBg, curAttrs)
+            if (curCol + 1 >= cols) {
+                pendingWrap = true
+            } else {
+                curCol++
+            }
+        }
+    }
+
+    private fun lineFeed() {
+        pendingWrap = false
+        if (curRow == scrollBottom) {
+            scrollUp(1)
+        } else if (curRow < rows - 1) {
+            curRow++
+        }
+    }
+
+    private fun reverseIndex() {
+        pendingWrap = false
+        if (curRow == scrollTop) {
+            scrollDown(1)
+        } else if (curRow > 0) {
+            curRow--
+        }
+    }
+
+    private fun scrollUp(lines: Int) {
+        val n = lines.coerceAtLeast(1).coerceAtMost(scrollBottom - scrollTop + 1)
+        val g = grid
+        val recordScrollback = !usingAlt && scrollTop == 0 && scrollBottom == rows - 1
+        if (recordScrollback) {
+            for (i in 0 until n) pushScrollback(g[i].copyOf())
+        }
+        for (r in scrollTop..(scrollBottom - n)) {
+            g[r] = g[r + n]
+        }
+        for (r in (scrollBottom - n + 1)..scrollBottom) {
+            g[r] = VtRow(cols).also { it.clear(fillBg = curBg) }
+        }
+    }
+
+    private fun scrollDown(lines: Int) {
+        val n = lines.coerceAtLeast(1).coerceAtMost(scrollBottom - scrollTop + 1)
+        val g = grid
+        for (r in scrollBottom downTo (scrollTop + n)) {
+            g[r] = g[r - n]
+        }
+        for (r in scrollTop until (scrollTop + n)) {
+            g[r] = VtRow(cols).also { it.clear(fillBg = curBg) }
+        }
+    }
+
+    private fun pushScrollback(row: VtRow) {
+        if (sbCapacity <= 0) return
+        if (sbCount < sbCapacity) {
+            sbRing[(sbHead + sbCount) % sbCapacity] = row
+            sbCount++
+        } else {
+            sbRing[sbHead] = row
+            sbHead = (sbHead + 1) % sbCapacity
+        }
+    }
+
+    private fun executeCsi(rawParams: String, finalChar: Char) {
+        // DECSTR soft terminal reset: ESC [ ! p
+        if (rawParams == "!" && finalChar == 'p') {
+            softResetInternal()
+            return
+        }
+        // Private DEC modes: ESC [ ? ... h / l
+        if (rawParams.startsWith("?")) {
+            if (finalChar == 'h' || finalChar == 'l') {
+                val enable = finalChar == 'h'
+                for (mode in parseIntParams(rawParams.substring(1))) {
+                    setPrivateMode(mode, enable)
+                }
+            }
+            return
+        }
+        // Ignore '>' or '=' kitty/secondary DA sequences cleanly
+        if (rawParams.startsWith(">") || rawParams.startsWith("=")) return
+
+        val params = parseIntParams(rawParams)
+        fun p(idx: Int, def: Int): Int = params.getOrNull(idx)?.takeIf { it > 0 } ?: def
+        fun p0(idx: Int): Int = params.getOrNull(idx) ?: 0
+
+        when (finalChar) {
+            'A' -> { pendingWrap = false; curRow = (curRow - p(0, 1)).coerceAtLeast(scrollTop) }
+            'B', 'e' -> { pendingWrap = false; curRow = (curRow + p(0, 1)).coerceAtMost(scrollBottom) }
+            'C', 'a' -> { pendingWrap = false; curCol = (curCol + p(0, 1)).coerceAtMost(cols - 1) }
+            'D' -> { pendingWrap = false; curCol = (curCol - p(0, 1)).coerceAtLeast(0) }
+            'E' -> { pendingWrap = false; curCol = 0; curRow = (curRow + p(0, 1)).coerceAtMost(scrollBottom) }
+            'F' -> { pendingWrap = false; curCol = 0; curRow = (curRow - p(0, 1)).coerceAtLeast(scrollTop) }
+            'G', '`' -> { pendingWrap = false; curCol = (p(0, 1) - 1).coerceIn(0, cols - 1) }
+            'd' -> { pendingWrap = false; curRow = (p(0, 1) - 1).coerceIn(0, rows - 1) }
+            'H', 'f' -> {
+                pendingWrap = false
+                curRow = (p(0, 1) - 1).coerceIn(0, rows - 1)
+                curCol = (p(1, 1) - 1).coerceIn(0, cols - 1)
+            }
+            'J' -> eraseDisplay(p0(0))
+            'K' -> eraseLine(p0(0))
+            'X' -> {
+                val n = p(0, 1)
+                grid[curRow].clear(curCol, (curCol + n).coerceAtMost(cols), curBg)
+            }
+            '@' -> grid[curRow].insertChars(curCol, p(0, 1), curBg)
+            'P' -> grid[curRow].deleteChars(curCol, p(0, 1), curBg)
+            'L' -> if (curRow in scrollTop..scrollBottom) {
+                val savedTop = scrollTop
+                scrollTop = curRow
+                scrollDown(p(0, 1))
+                scrollTop = savedTop
+            }
+            'M' -> if (curRow in scrollTop..scrollBottom) {
+                val savedTop = scrollTop
+                scrollTop = curRow
+                scrollUp(p(0, 1))
+                scrollTop = savedTop
+            }
+            'S' -> scrollUp(p(0, 1))
+            'T' -> scrollDown(p(0, 1))
+            'r' -> {
+                val top = (p(0, 1) - 1).coerceIn(0, rows - 1)
+                val bot = (params.getOrNull(1)?.takeIf { it > 0 }?.minus(1) ?: (rows - 1)).coerceIn(0, rows - 1)
+                if (top < bot) {
+                    scrollTop = top
+                    scrollBottom = bot
+                } else {
+                    scrollTop = 0
+                    scrollBottom = rows - 1
+                }
+                curRow = 0
+                curCol = 0
+                pendingWrap = false
+            }
+            's' -> { savedRow = curRow; savedCol = curCol }
+            'u' -> { curRow = savedRow.coerceIn(0, rows - 1); curCol = savedCol.coerceIn(0, cols - 1); pendingWrap = false }
+            'm' -> applySgr(rawParams)
+        }
+    }
+
+    private fun eraseDisplay(mode: Int) {
+        val g = grid
+        when (mode) {
+            0 -> {
+                g[curRow].clear(curCol, cols, curBg)
+                for (r in (curRow + 1) until rows) g[r].clear(fillBg = curBg)
+            }
+            1 -> {
+                for (r in 0 until curRow) g[r].clear(fillBg = curBg)
+                g[curRow].clear(0, (curCol + 1).coerceAtMost(cols), curBg)
+            }
+            2, 3 -> {
+                for (r in 0 until rows) g[r].clear(fillBg = curBg)
+                if (mode == 3 && !usingAlt) clearScrollback()
+            }
+        }
+    }
+
+    private fun eraseLine(mode: Int) {
+        val row = grid[curRow]
+        when (mode) {
+            0 -> row.clear(curCol, cols, curBg)
+            1 -> row.clear(0, (curCol + 1).coerceAtMost(cols), curBg)
+            2 -> row.clear(0, cols, curBg)
+        }
+    }
+
+    private fun setPrivateMode(mode: Int, enable: Boolean) {
+        when (mode) {
+            1 -> appCursorMode = enable
+            7 -> autoWrapMode = enable
+            25 -> cursorVisible = enable
+            2004 -> bracketedPasteMode = enable
+            47, 1047, 1049 -> {
+                if (enable && !usingAlt) {
+                    if (mode == 1049) {
+                        savedMainRow = curRow
+                        savedMainCol = curCol
+                    }
+                    usingAlt = true
+                    for (r in 0 until rows) altGrid[r].clear()
+                    curRow = 0
+                    curCol = 0
+                    scrollTop = 0
+                    scrollBottom = rows - 1
+                    pendingWrap = false
+                } else if (!enable && usingAlt) {
+                    usingAlt = false
+                    if (mode == 1049) {
+                        curRow = savedMainRow.coerceIn(0, rows - 1)
+                        curCol = savedMainCol.coerceIn(0, cols - 1)
+                    }
+                    scrollTop = 0
+                    scrollBottom = rows - 1
+                    pendingWrap = false
+                }
+            }
+            // ?9001 (win32-input-mode) and ?2026 (sync output) intentionally ignored cleanly per spec
+        }
+    }
+
+    private fun applySgr(raw: String) {
+        if (raw.isEmpty()) {
+            curFg = TerminalPalette.COLOR_DEFAULT
+            curBg = TerminalPalette.COLOR_DEFAULT
+            curAttrs = 0
+            return
+        }
+        // Normalize colon sub-params (e.g., 38:2::r:g:b) alongside standard semicolon params
+        val tokens = raw.split(';', ':').map { it.toIntOrNull() ?: 0 }
+        var i = 0
+        while (i < tokens.size) {
+            when (val code = tokens[i]) {
+                0 -> { curFg = TerminalPalette.COLOR_DEFAULT; curBg = TerminalPalette.COLOR_DEFAULT; curAttrs = 0 }
+                1 -> curAttrs = curAttrs or CellAttr.BOLD
+                2 -> curAttrs = curAttrs or CellAttr.DIM
+                3 -> curAttrs = curAttrs or CellAttr.ITALIC
+                4 -> curAttrs = curAttrs or CellAttr.UNDERLINE
+                7 -> curAttrs = curAttrs or CellAttr.INVERSE
+                9 -> curAttrs = curAttrs or CellAttr.STRIKE
+                22 -> curAttrs = curAttrs and (CellAttr.BOLD or CellAttr.DIM).inv()
+                23 -> curAttrs = curAttrs and CellAttr.ITALIC.inv()
+                24 -> curAttrs = curAttrs and CellAttr.UNDERLINE.inv()
+                27 -> curAttrs = curAttrs and CellAttr.INVERSE.inv()
+                29 -> curAttrs = curAttrs and CellAttr.STRIKE.inv()
+                in 30..37 -> curFg = code - 30
+                39 -> curFg = TerminalPalette.COLOR_DEFAULT
+                in 40..47 -> curBg = code - 40
+                49 -> curBg = TerminalPalette.COLOR_DEFAULT
+                in 90..97 -> curFg = code - 90 + 8
+                in 100..107 -> curBg = code - 100 + 8
+                38, 48 -> {
+                    val isFg = code == 38
+                    val mode = tokens.getOrNull(i + 1)
+                    if (mode == 5 && i + 2 < tokens.size) {
+                        val idx = tokens[i + 2].coerceIn(0, 255)
+                        if (isFg) curFg = idx else curBg = idx
+                        i += 2
+                    } else if (mode == 2 && i + 4 < tokens.size) {
+                        val rgb = TerminalPalette.packRgb(tokens[i + 2], tokens[i + 3], tokens[i + 4])
+                        if (isFg) curFg = rgb else curBg = rgb
+                        i += 4
+                    }
+                }
+            }
+            i++
+        }
+    }
+
+    private fun softResetInternal() {
+        usingAlt = false
+        curFg = TerminalPalette.COLOR_DEFAULT
+        curBg = TerminalPalette.COLOR_DEFAULT
+        curAttrs = 0
+        cursorVisible = true
+        appCursorMode = false
+        bracketedPasteMode = false
+        autoWrapMode = true
+        scrollTop = 0
+        scrollBottom = rows - 1
+        pendingWrap = false
+    }
+
+    private fun hardResetInternal() {
+        softResetInternal()
+        clearScrollback()
+        for (r in 0 until rows) {
+            mainGrid[r].clear()
+            altGrid[r].clear()
+        }
+        curRow = 0
+        curCol = 0
+    }
+
+    private fun parseIntParams(s: String): List<Int> {
+        if (s.isEmpty()) return emptyList()
+        return s.split(';').map { it.toIntOrNull() ?: 0 }
+    }
+}
