@@ -1277,17 +1277,20 @@ class AnywhereRepository(private val appContext: Context) {
                     bg = if (dark) "#111317" else "#fbf8f2",
                     cursor = if (dark) "#d8dfec" else "#2f8fa6",
                 )
+                emulator.resetForAttach()
                 val attached = client.attachTerminal(
                     address = term.record.address,
                     cols = if (fitMode) reqCols else 0,
                     rows = if (fitMode) reqRows else 0,
                     observe = false,
                     resumed = !fitMode, // Desktop Wide mode: non-intrusive, never steals Mac split size!
-                    history = 400,
+                    history = ATTACH_HISTORY_LINES,
                     display = if (fitMode) facts else null,
                 )
                 activeAttachClient = client
                 activeAttachChannel = attached.channel
+                // Boost initial stream flow-control window so full multi-thousand-line history streams in one burst
+                client.sendCredit(attached.channel, WireLimits.EVENT_CREDIT_BOOST)
                 if (!fitMode && attached.terminal.cols > 1 && attached.terminal.rows > 1) {
                     _terminalFrameTick.value = emulator.resize(attached.terminal.cols, attached.terminal.rows)
                 }
@@ -1303,7 +1306,7 @@ class AnywhereRepository(private val appContext: Context) {
                             val gen = emulator.feed(ev.bytes)
                             _terminalFrameTick.value = gen
                             uncredited += ev.bytes.size
-                            if (uncredited >= 8_192 || ev.bytes.size < 4_096) {
+                            if (uncredited >= WireLimits.CREDIT_BATCH_THRESHOLD || ev.bytes.size < 4_096) {
                                 client.sendCredit(attached.channel, uncredited)
                                 uncredited = 0
                             }
@@ -1413,6 +1416,24 @@ class AnywhereRepository(private val appContext: Context) {
         sendTerminalRawBytes(bytes)
     }
 
+    /**
+     * Forwards SGR/X10 mouse wheel events (or alternate-screen arrow fallback) so full-screen TUIs
+     * such as Claude Code, Pi, OpenCode, tmux, and vim scroll infinitely through their conversation history.
+     */
+    fun sendTerminalMouseWheel(up: Boolean, col: Int, row: Int) {
+        val act = _state.value.activeTerminal ?: return
+        val (usingAlt, mouseTracking, mouseSgr) = act.emulator.scrollModes()
+        val bytes = when {
+            mouseTracking -> VtKeyEncoder.encodeMouseWheel(up = up, col = col, row = row, sgrMode = mouseSgr)
+            usingAlt -> VtKeyEncoder.encodeSpecial(
+                if (up) SpecialKey.UP else SpecialKey.DOWN,
+                appCursor = act.emulator.snapshot().appCursorMode,
+            )
+            else -> return
+        }
+        sendTerminalRawBytes(bytes)
+    }
+
     private fun sendTerminalRawBytes(bytes: ByteArray) {
         if (bytes.isEmpty()) return
         val ch = activeAttachChannel ?: return
@@ -1508,6 +1529,7 @@ class AnywhereRepository(private val appContext: Context) {
         private const val MAX_RADAR_SUMMARIES = 12
         private const val WORKING_SUMMARY_COOLDOWN_MS = 25_000L
         private const val AUTO_UPDATE_INTERVAL_MS = 6L * 60L * 60L * 1000L
+        private const val ATTACH_HISTORY_LINES = 20_000
 
         private fun cleanScreenLines(raw: String?): List<String> {
             if (raw.isNullOrBlank()) return emptyList()

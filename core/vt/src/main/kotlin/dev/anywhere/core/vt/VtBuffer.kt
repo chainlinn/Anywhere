@@ -122,6 +122,9 @@ class VtSnapshot(
     val title: String,
     val appCursorMode: Boolean,
     val bracketedPasteMode: Boolean,
+    val mouseTrackingEnabled: Boolean = false,
+    val mouseSgrMode: Boolean = false,
+    val altScrollMode: Boolean = false,
 )
 
 object CharWidth {

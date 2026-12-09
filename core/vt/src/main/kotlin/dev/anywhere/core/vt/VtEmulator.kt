@@ -19,6 +19,9 @@ class VtViewportSlice(
     val title: String,
     val appCursorMode: Boolean,
     val bracketedPasteMode: Boolean,
+    val mouseTrackingEnabled: Boolean = false,
+    val mouseSgrMode: Boolean = false,
+    val altScrollMode: Boolean = false,
 )
 
 /**
@@ -34,7 +37,7 @@ class VtViewportSlice(
 class VtEmulator(
     initialCols: Int = 80,
     initialRows: Int = 24,
-    private val maxScrollback: Int = 5_000,
+    private val maxScrollback: Int = 20_000,
 ) {
     private val lock = Any()
 
@@ -70,6 +73,9 @@ class VtEmulator(
     private var appCursorMode: Boolean = false
     private var bracketedPasteMode: Boolean = false
     private var autoWrapMode: Boolean = true
+    private var mouseTrackingMask: Int = 0
+    private var mouseSgrMode: Boolean = false
+    private var altScrollMode: Boolean = false
     private var windowTitle: String = ""
 
     private var generation: Long = 1L
@@ -123,6 +129,17 @@ class VtEmulator(
         generation
     }
 
+    /** Clears grids and scrollback cleanly before feeding a fresh `terminal.attach` history replay. */
+    fun resetForAttach(): Long = synchronized(lock) {
+        hardResetInternal()
+        generation++
+        generation
+    }
+
+    fun scrollModes(): Triple<Boolean, Boolean, Boolean> = synchronized(lock) {
+        Triple(usingAlt, mouseTrackingMask != 0, mouseSgrMode)
+    }
+
     fun currentGeneration(): Long = synchronized(lock) { generation }
 
     fun snapshot(requestedScrollOffset: Int = 0): VtSnapshot = synchronized(lock) {
@@ -155,6 +172,9 @@ class VtEmulator(
             title = windowTitle,
             appCursorMode = appCursorMode,
             bracketedPasteMode = bracketedPasteMode,
+            mouseTrackingEnabled = mouseTrackingMask != 0,
+            mouseSgrMode = mouseSgrMode,
+            altScrollMode = altScrollMode,
         )
     }
 
@@ -191,6 +211,9 @@ class VtEmulator(
             title = windowTitle,
             appCursorMode = appCursorMode,
             bracketedPasteMode = bracketedPasteMode,
+            mouseTrackingEnabled = mouseTrackingMask != 0,
+            mouseSgrMode = mouseSgrMode,
+            altScrollMode = altScrollMode,
         )
     }
 
@@ -652,6 +675,11 @@ class VtEmulator(
             1 -> appCursorMode = enable
             7 -> autoWrapMode = enable
             25 -> cursorVisible = enable
+            1000 -> mouseTrackingMask = if (enable) mouseTrackingMask or 1 else mouseTrackingMask and 1.inv()
+            1002 -> mouseTrackingMask = if (enable) mouseTrackingMask or 2 else mouseTrackingMask and 2.inv()
+            1003 -> mouseTrackingMask = if (enable) mouseTrackingMask or 4 else mouseTrackingMask and 4.inv()
+            1006 -> mouseSgrMode = enable
+            1007 -> altScrollMode = enable
             2004 -> bracketedPasteMode = enable
             47, 1047, 1049 -> {
                 if (enable && !usingAlt) {
@@ -729,8 +757,11 @@ class VtEmulator(
         }
     }
 
+    /**
+     * VT420/xterm DECSTR (`ESC [ ! p`) soft reset: resets modes, attributes, and scroll margins
+     * while strictly PRESERVING alternate-screen state (crucial because `hc` emits `?1049h` followed by `ESC[!p`).
+     */
     private fun softResetInternal() {
-        usingAlt = false
         curFg = TerminalPalette.COLOR_DEFAULT
         curBg = TerminalPalette.COLOR_DEFAULT
         curAttrs = 0
@@ -738,12 +769,16 @@ class VtEmulator(
         appCursorMode = false
         bracketedPasteMode = false
         autoWrapMode = true
+        mouseTrackingMask = 0
+        mouseSgrMode = false
+        altScrollMode = false
         scrollTop = 0
         scrollBottom = rows - 1
         pendingWrap = false
     }
 
     private fun hardResetInternal() {
+        usingAlt = false
         softResetInternal()
         clearScrollback()
         for (r in 0 until rows) {

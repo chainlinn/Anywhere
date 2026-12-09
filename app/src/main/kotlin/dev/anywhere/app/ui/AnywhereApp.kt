@@ -126,6 +126,7 @@ fun AnywhereApp(repository: AnywhereRepository) {
                         onBack = { repository.detachActiveTerminal() },
                         onSendText = { txt, ctrl -> repository.sendTerminalText(txt, ctrl) },
                         onSendSpecialKey = { key -> repository.sendTerminalSpecialKey(key) },
+                        onSendMouseWheel = { up, col, row -> repository.sendTerminalMouseWheel(up, col, row) },
                         onResize = { cols, rows -> repository.resizeActiveTerminal(cols, rows) },
                         onSetFitMode = { fit, cols, rows -> repository.setFitPhoneMode(fit, cols, rows) },
                         onFontSpChange = { sp -> repository.setTerminalFontSp(sp) },

@@ -95,4 +95,36 @@ class VtEmulatorTest {
         assertEquals("ROW-6", topSlice.lines[0].toPlainString())
         assertEquals("ROW-7", topSlice.lines[1].toPlainString())
     }
+
+    @Test
+    fun decstrPreservesAlternateScreenAndTracksSgrMouseModes() {
+        val vt = VtEmulator(initialCols = 80, initialRows = 24)
+        // Exact attach prefix emitted by herdr-core for Claude Code & Pi
+        val attachPrefix = "\u0018\u001B[!p\u001B[?1049h\u001B[!p\u001B[?1000h\u001B[?1002h\u001B[?1003h\u001B[?1006hHello Pi"
+        vt.feed(attachPrefix.toByteArray(StandardCharsets.UTF_8))
+
+        val (usingAlt, mouseTracking, mouseSgr) = vt.scrollModes()
+        assertTrue(usingAlt)
+        assertTrue(mouseTracking)
+        assertTrue(mouseSgr)
+        assertEquals(0, vt.metrics().third)
+
+        val upWheel = String(VtKeyEncoder.encodeMouseWheel(up = true, col = 12, row = 8, sgrMode = true), StandardCharsets.UTF_8)
+        val downWheel = String(VtKeyEncoder.encodeMouseWheel(up = false, col = 12, row = 8, sgrMode = true), StandardCharsets.UTF_8)
+        assertEquals("\u001B[<64;12;8M", upWheel)
+        assertEquals("\u001B[<65;12;8M", downWheel)
+    }
+
+    @Test
+    fun deepDefaultScrollbackRetainsBeyondFiveThousandLines() {
+        val vt = VtEmulator(initialCols = 20, initialRows = 10)
+        val sb = StringBuilder()
+        for (i in 1..6500) sb.append("LINE-").append(i).append("\r\n")
+        vt.feed(sb.toString().toByteArray(StandardCharsets.UTF_8))
+
+        val (_, _, sbCount) = vt.metrics()
+        assertTrue("Expected > 6000 scrollback lines, got $sbCount", sbCount > 6000)
+        val firstRow = vt.readViewport(0, 1).lines[0].toPlainString()
+        assertEquals("LINE-1", firstRow)
+    }
 }

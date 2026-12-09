@@ -165,6 +165,7 @@ fun TerminalScreen(
     onBack: () -> Unit,
     onSendText: (String, Boolean) -> Unit,
     onSendSpecialKey: (SpecialKey) -> Unit,
+    onSendMouseWheel: (up: Boolean, col: Int, row: Int) -> Unit,
     onResize: (Int, Int) -> Unit,
     onSetFitMode: (Boolean, Int, Int) -> Unit,
     onFontSpChange: (Float) -> Unit,
@@ -202,6 +203,7 @@ fun TerminalScreen(
     var lastTapX by remember { mutableFloatStateOf(0f) }
     var fadeIndicatorJob by remember { mutableStateOf<Job?>(null) }
     var resizeDebounceJob by remember { mutableStateOf<Job?>(null) }
+    var wheelFlingJob by remember(terminal.globalKey) { mutableStateOf<Job?>(null) }
 
     // Reusable native Paints (ZERO per-frame allocation)
     val asciiPaint = remember {
@@ -484,13 +486,27 @@ fun TerminalScreen(
                 .onSizeChanged { canvasSize = it }
                 .pointerInput(terminal.globalKey, terminal.fitPhoneMode, baseCellW, baseCellH, viewportW, viewportH) {
                     val decay = exponentialDecay<Float>(frictionMultiplier = 2.2f)
+                    val wheelStepPx = with(density) { 18.dp.toPx() }.coerceAtLeast(16f)
+
+                    fun pointerCell(pos: Offset, cols: Int, rows: Int, effScale: Float): Pair<Int, Int> {
+                        val c = (floor(((pos.x - padHPx) + (if (terminal.fitPhoneMode) 0f else camX.value)) / (baseCellW * effScale)).toInt() + 1)
+                            .coerceIn(1, cols.coerceAtLeast(1))
+                        val r = (floor((pos.y - padVPx) / (baseCellH * effScale)).toInt() + 1)
+                            .coerceIn(1, rows.coerceAtLeast(1))
+                        return c to r
+                    }
+
                     awaitEachGesture {
                         val firstDown = awaitFirstDown(requireUnconsumed = false)
                         if (dpadOpen) dpadOpen = false
+                        wheelFlingJob?.cancel()
                         val downTime = System.currentTimeMillis()
                         val downPos = firstDown.position
+                        var lastPos = downPos
                         var moved = false
                         var multiTouched = false
+                        var wheelCarryPx = 0f
+                        var localScrollY = scrollFromBottomPx.value
                         val velocityTracker = VelocityTracker()
                         velocityTracker.addPosition(firstDown.uptimeMillis, downPos)
 
@@ -526,7 +542,8 @@ fun TerminalScreen(
                                     val nextX = ((camX.value + focalX) * ratio - focalX - pan.x).coerceIn(0f, maxX)
 
                                     val maxY = (totalLines * baseCellH * newS - viewportH).coerceAtLeast(0f)
-                                    val nextScroll = (scrollFromBottomPx.value * ratio + pan.y).coerceIn(0f, maxY)
+                                    val nextScroll = (localScrollY * ratio + pan.y).coerceIn(0f, maxY)
+                                    localScrollY = nextScroll
 
                                     scope.launch {
                                         wideScale.snapTo(newS)
@@ -547,6 +564,7 @@ fun TerminalScreen(
                                 event.changes.forEach { if (it.positionChanged()) it.consume() }
                             } else {
                                 val change = active.first()
+                                lastPos = change.position
                                 val delta = change.position - change.previousPosition
                                 if (abs(delta.x) > 1.5f || abs(delta.y) > 1.5f) moved = true
                                 if (moved && !multiTouched) {
@@ -556,10 +574,30 @@ fun TerminalScreen(
                                     val maxY = (totalLines * baseCellH * effScale - viewportH).coerceAtLeast(0f)
 
                                     val nextX = (camX.value - delta.x).coerceIn(0f, maxX)
-                                    val nextScroll = (scrollFromBottomPx.value + delta.y).coerceIn(0f, maxY)
+                                    val rawNextScroll = localScrollY + delta.y
+                                    val clampedNextScroll = rawNextScroll.coerceIn(0f, maxY)
+                                    val overflowY = rawNextScroll - clampedNextScroll
+                                    localScrollY = clampedNextScroll
+
                                     scope.launch {
                                         if (!terminal.fitPhoneMode) camX.snapTo(nextX)
-                                        scrollFromBottomPx.snapTo(nextScroll)
+                                        scrollFromBottomPx.snapTo(clampedNextScroll)
+                                    }
+
+                                    // Seamless overflow scroll -> SGR Mouse Wheel for alt-screen TUIs (Claude Code, Pi, tmux, vim)
+                                    val (usingAlt, mouseTracking, _) = terminal.emulator.scrollModes()
+                                    val remoteScrollable = usingAlt || mouseTracking
+                                    if (remoteScrollable && abs(overflowY) > 0.01f && abs(delta.y) >= abs(delta.x) * 0.65f) {
+                                        wheelCarryPx += overflowY
+                                        val (pCol, pRow) = pointerCell(change.position, cols, rows, effScale)
+                                        while (wheelCarryPx >= wheelStepPx) {
+                                            wheelCarryPx -= wheelStepPx
+                                            onSendMouseWheel(true, pCol, pRow)
+                                        }
+                                        while (wheelCarryPx <= -wheelStepPx) {
+                                            wheelCarryPx += wheelStepPx
+                                            onSendMouseWheel(false, pCol, pRow)
+                                        }
                                     }
                                     pokeScrollIndicators()
                                     change.consume()
@@ -567,7 +605,7 @@ fun TerminalScreen(
                             }
                         }
 
-                        // On finger up: inertial fling OR double-tap smart zoom toggle!
+                        // On finger up: inertial fling OR remote wheel coasting OR double-tap smart zoom toggle!
                         if (!moved && !multiTouched) {
                             val now = System.currentTimeMillis()
                             if (now - lastTapMs < 290L && abs(downPos.x - lastTapX) < 120f) {
@@ -601,6 +639,8 @@ fun TerminalScreen(
                             val effScale = if (terminal.fitPhoneMode) 1f else wideScale.value
                             val maxX = if (terminal.fitPhoneMode) 0f else (cols * baseCellW * effScale - viewportW).coerceAtLeast(0f)
                             val maxY = ((sbCount + rows) * baseCellH * effScale - viewportH).coerceAtLeast(0f)
+                            val (usingAlt, mouseTracking, _) = terminal.emulator.scrollModes()
+                            val remoteScrollable = usingAlt || mouseTracking
 
                             if (!terminal.fitPhoneMode && abs(v.x) > 80f) {
                                 scope.launch {
@@ -608,7 +648,21 @@ fun TerminalScreen(
                                     camX.animateDecay(-v.x, decay)
                                 }
                             }
-                            if (abs(v.y) > 80f) {
+
+                            val pushingTopRemote = remoteScrollable && v.y > 260f && localScrollY >= maxY - 2f
+                            val pushingBottomRemote = remoteScrollable && v.y < -260f && localScrollY <= 2f
+                            if ((pushingTopRemote || pushingBottomRemote) && abs(v.y) >= abs(v.x) * 0.85f) {
+                                val wheelUp = pushingTopRemote
+                                val ticks = ((abs(v.y) - 200f) / 360f).toInt().coerceIn(2, 14)
+                                val (pCol, pRow) = pointerCell(lastPos, cols, rows, effScale)
+                                wheelFlingJob = scope.launch {
+                                    for (i in 0 until ticks) {
+                                        onSendMouseWheel(wheelUp, pCol, pRow)
+                                        val stepDelay = (18L + i * 3L).coerceAtMost(55L)
+                                        delay(stepDelay)
+                                    }
+                                }
+                            } else if (abs(v.y) > 80f) {
                                 scope.launch {
                                     scrollFromBottomPx.updateBounds(lowerBound = 0f, upperBound = maxY)
                                     scrollFromBottomPx.animateDecay(v.y, decay)
