@@ -224,6 +224,7 @@ fun TerminalScreen(
     }
     val bgPaint = remember { Paint().apply { style = Paint.Style.FILL } }
     val cursorPaint = remember { Paint().apply { style = Paint.Style.FILL } }
+    val linkUnderlinePaint = remember { Paint().apply { style = Paint.Style.FILL } }
     val runBuilder = remember { StringBuilder(256) }
 
     // Base cell metrics at scale = 1.0 (from real JetBrains Mono!)
@@ -549,9 +550,14 @@ fun TerminalScreen(
                             if (!moved && !multiTouched) {
                                 longPressTriggered = true
                                 haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                val (_, r, sb) = terminal.emulator.metrics()
+                                val (cCols, r, sb) = terminal.emulator.metrics()
                                 val effScale = if (terminal.fitPhoneMode) 1f else wideScale.value
+                                val cellW = (baseCellW * effScale).coerceAtLeast(1f)
                                 val cellH = (baseCellH * effScale).coerceAtLeast(1f)
+                                val curCamX = if (terminal.fitPhoneMode) 0f else camX.value
+                                val hitCol = floor((curCamX + (downPos.x - padHPx).coerceAtLeast(0f)) / cellW)
+                                    .toInt()
+                                    .coerceIn(0, (cCols - 1).coerceAtLeast(0))
                                 val totalLines = sb + r
                                 val totalContentH = totalLines * cellH
                                 val maxScrollBottom = (totalContentH - viewportH).coerceAtLeast(0f)
@@ -560,7 +566,11 @@ fun TerminalScreen(
                                 val hitRow = floor((topVirtualY + (downPos.y - padVPx).coerceAtLeast(0f)) / cellH)
                                     .toInt()
                                     .coerceIn(0, (totalLines - 1).coerceAtLeast(0))
-                                copyOverlaySnapshot = terminal.emulator.extractLogicalSnapshot(centerVirtualRow = hitRow, radiusRows = 110)
+                                copyOverlaySnapshot = terminal.emulator.extractLogicalSnapshot(
+                                    centerVirtualRow = hitRow,
+                                    centerCol = hitCol,
+                                    radiusRows = 110,
+                                )
                             }
                         }
 
@@ -796,6 +806,9 @@ fun TerminalScreen(
                             col--
                         }
                         val rowLimit = minOf(row.cols, lastColExclusive)
+                        val rowLinks = row.linkIds
+                        val linkLineY = (baseY + (cellH - baseline) * 0.42f).coerceAtMost(topY + cellH - 1.2f)
+                        val linkLineH = (1.15f * effScale).coerceIn(1f, 2.2f)
 
                         while (col < rowLimit) {
                             val attr = row.attrs[col]
@@ -810,6 +823,7 @@ fun TerminalScreen(
                             val fgArgb = vtPalette.resolveColor(rawFg, isForeground = !inverse)
                             val bgArgb = vtPalette.resolveColor(rawBg, isForeground = inverse)
                             val isWide = (attr and CellAttr.WIDE) != 0
+                            val isLinked = rowLinks != null && rowLinks[col] != 0
 
                             if (isWide) {
                                 val x = padHPx + col * cellW - curCamX
@@ -824,17 +838,23 @@ fun TerminalScreen(
                                 val glyphW = cjkPaint.measureText(ch)
                                 val dx = ((slotW - glyphW) * 0.5f).coerceAtLeast(0f)
                                 nc.drawText(ch, x + dx, baseY, cjkPaint)
+                                if (isLinked && (attr and CellAttr.UNDERLINE) == 0) {
+                                    linkUnderlinePaint.color = fgArgb
+                                    linkUnderlinePaint.alpha = 112
+                                    nc.drawRect(x, linkLineY, x + slotW, linkLineY + linkLineH, linkUnderlinePaint)
+                                }
                                 col += 2
                                 continue
                             }
 
-                            // Batch contiguous single-width ASCII/symbol cells sharing (fg, bg, attrs)
+                            // Batch contiguous single-width ASCII/symbol cells sharing (fg, bg, attrs, link)
                             val startCol = col
                             runBuilder.setLength(0)
                             while (col < rowLimit) {
                                 val a = row.attrs[col]
                                 if ((a and (CellAttr.WIDE or CellAttr.WIDE_CONT)) != 0) break
                                 if (a != attr || row.fg[col] != row.fg[startCol] || row.bg[col] != row.bg[startCol]) break
+                                if (rowLinks != null && (rowLinks[col] != 0) != isLinked) break
                                 runBuilder.appendCodePoint(row.codepoints[col])
                                 col++
                             }
@@ -856,6 +876,11 @@ fun TerminalScreen(
                             if (hasInk) {
                                 applyPaintStyle(asciiPaint, fonts.pick(attr), fgArgb, attr)
                                 nc.drawText(runBuilder, 0, runBuilder.length, x, baseY, asciiPaint)
+                            }
+                            if (isLinked && (attr and CellAttr.UNDERLINE) == 0 && hasInk) {
+                                linkUnderlinePaint.color = fgArgb
+                                linkUnderlinePaint.alpha = 112
+                                nc.drawRect(x, linkLineY, x + runCount * cellW, linkLineY + linkLineH, linkUnderlinePaint)
                             }
                         }
                     }
@@ -1106,6 +1131,7 @@ fun TerminalScreen(
         copyOverlaySnapshot?.let { snap ->
             TerminalSmartCopyOverlay(
                 snapshot = snap,
+                vtPalette = vtPalette,
                 onDismiss = { copyOverlaySnapshot = null },
                 onShowToast = onShowToast,
             )

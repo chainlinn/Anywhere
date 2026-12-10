@@ -68,6 +68,9 @@ class VtEmulator(
     private var curFg: Int = TerminalPalette.COLOR_DEFAULT
     private var curBg: Int = TerminalPalette.COLOR_DEFAULT
     private var curAttrs: Int = 0
+    private var curLinkId: Int = 0
+    private val hyperlinkList = ArrayList<String>(16)
+    private val hyperlinkIndex = HashMap<String, Int>(16)
 
     private var cursorVisible: Boolean = true
     private var appCursorMode: Boolean = false
@@ -92,7 +95,8 @@ class VtEmulator(
     private var state: ParseState = ParseState.GROUND
     private var escIntermediate: Char = '\u0000'
     private val csiBuf = StringBuilder(64)
-    private val oscBuf = StringBuilder(128)
+    private val oscBytes = ByteArray(4096)
+    private var oscLen: Int = 0
 
     private val grid: Array<VtRow> get() = if (usingAlt) altGrid else mainGrid
 
@@ -229,16 +233,27 @@ class VtEmulator(
     }
 
     /**
-     * Extracts a frozen logical-line snapshot centered on [centerVirtualRow], automatically unwrapping
-     * soft-wrapped rows (`VtRow.wrapped`) so long URLs, commands, and Chinese paragraphs copy cleanly.
+     * Extracts a frozen rich logical-line snapshot centered on [centerVirtualRow], automatically
+     * unwrapping soft-wrapped rows (`VtRow.wrapped`), preserving full ANSI SGR style runs, and
+     * resolving any OSC 8 hyperlinks (including the exact URI under [centerCol] if provided).
      */
-    fun extractLogicalSnapshot(centerVirtualRow: Int, radiusRows: Int = 110): VtLogicalTextSnapshot = synchronized(lock) {
+    fun extractLogicalSnapshot(
+        centerVirtualRow: Int,
+        centerCol: Int = -1,
+        radiusRows: Int = 110,
+    ): VtLogicalTextSnapshot = synchronized(lock) {
         val sbSize = if (usingAlt) 0 else sbCount
         val total = sbSize + rows
         if (total <= 0) {
             return VtLogicalTextSnapshot(emptyList(), -1, "")
         }
         val clampedCenter = centerVirtualRow.coerceIn(0, total - 1)
+        val focusedHyperlinkUri = if (centerCol >= 0) {
+            val centerRow = rowAtVirtual(clampedCenter, sbSize)
+            resolveHyperlink(centerRow.linkIdAt(centerCol))
+        } else {
+            null
+        }
         var start = (clampedCenter - radiusRows).coerceAtLeast(0)
         var end = (clampedCenter + radiusRows).coerceAtMost(total - 1)
 
@@ -246,7 +261,7 @@ class VtEmulator(
         while (start > 0 && rowAtVirtual(start - 1, sbSize).wrapped) start--
         while (end < total - 1 && rowAtVirtual(end, sbSize).wrapped) end++
 
-        val allLines = unwrapRowRange(start, end)
+        val allLines = unwrapRowRange(start, end, collectRuns = true)
         // Trim trailing blank rows after the last non-blank line while keeping focused line intact
         var lastUseful = allLines.indexOfLast { it.text.isNotEmpty() }
         val focusRawIdx = allLines.indexOfFirst { clampedCenter in it.startVirtualRow..it.endVirtualRow }
@@ -254,7 +269,7 @@ class VtEmulator(
         val trimmed = if (lastUseful >= 0) allLines.subList(0, lastUseful + 1) else emptyList()
         val focusedIdx = if (focusRawIdx in trimmed.indices) focusRawIdx else trimmed.lastIndex
 
-        val visibleText = unwrapRowRange(sbSize, total - 1)
+        val visibleText = unwrapRowRange(sbSize, total - 1, collectRuns = false)
             .joinToString("\n") { it.text }
             .trimEnd()
 
@@ -262,6 +277,7 @@ class VtEmulator(
             lines = trimmed,
             focusedLineIndex = focusedIdx,
             visibleScreenText = visibleText,
+            focusedHyperlinkUri = focusedHyperlinkUri,
         )
     }
 
@@ -273,7 +289,7 @@ class VtEmulator(
         }
     }
 
-    private fun unwrapRowRange(startRow: Int, endRowInclusive: Int): List<VtLogicalLine> {
+    private fun unwrapRowRange(startRow: Int, endRowInclusive: Int, collectRuns: Boolean = false): List<VtLogicalLine> {
         val sbSize = if (usingAlt) 0 else sbCount
         val total = sbSize + rows
         if (total <= 0 || startRow > endRowInclusive) return emptyList()
@@ -283,21 +299,121 @@ class VtEmulator(
         var r = s
         while (r <= e) {
             val lineStart = r
-            val sb = StringBuilder(cols)
-            while (true) {
-                val row = rowAtVirtual(r, sbSize)
-                if (row.wrapped && r < e) {
-                    sb.append(row.toRawWidthString())
-                    r++
-                } else {
-                    sb.append(row.toPlainString())
-                    break
+            if (!collectRuns) {
+                val sb = StringBuilder(cols)
+                while (true) {
+                    val row = rowAtVirtual(r, sbSize)
+                    if (row.wrapped && r < e) {
+                        sb.append(row.toRawWidthString())
+                        r++
+                    } else {
+                        sb.append(row.toPlainString())
+                        break
+                    }
                 }
+                out.add(VtLogicalLine(text = sb.toString().trimEnd(), startVirtualRow = lineStart, endVirtualRow = r))
+            } else {
+                val sb = StringBuilder(cols)
+                val runs = ArrayList<VtStyledRun>(4)
+                var curStart = 0
+                var runFg = TerminalPalette.COLOR_DEFAULT
+                var runBg = TerminalPalette.COLOR_DEFAULT
+                var runAttrs = 0
+                var runUri: String? = null
+                var hasActiveRun = false
+
+                while (true) {
+                    val row = rowAtVirtual(r, sbSize)
+                    val isWrappedIntermediate = row.wrapped && r < e
+                    val limitExclusive = if (isWrappedIntermediate) {
+                        row.cols
+                    } else {
+                        var lastNonSpace = row.cols - 1
+                        while (lastNonSpace >= 0 &&
+                            row.codepoints[lastNonSpace] == ' '.code &&
+                            (row.attrs[lastNonSpace] and CellAttr.WIDE_CONT) == 0 &&
+                            row.linkIdAt(lastNonSpace) == 0
+                        ) {
+                            lastNonSpace--
+                        }
+                        lastNonSpace + 1
+                    }
+                    val rowLinks = row.linkIds
+                    for (col in 0 until limitExclusive) {
+                        val rawAttr = row.attrs[col]
+                        if ((rawAttr and CellAttr.WIDE_CONT) != 0) continue
+                        val cp = row.codepoints[col]
+                        if (cp !in 0..0x10FFFF) continue
+
+                        val styleAttr = rawAttr and STYLE_ATTR_MASK
+                        val cellFg = row.fg[col]
+                        val cellBg = row.bg[col]
+                        val cellUri = if (rowLinks != null) resolveHyperlink(rowLinks[col]) else null
+                        val charStart = sb.length
+                        sb.appendCodePoint(cp)
+
+                        if (!hasActiveRun) {
+                            curStart = charStart
+                            runFg = cellFg
+                            runBg = cellBg
+                            runAttrs = styleAttr
+                            runUri = cellUri
+                            hasActiveRun = true
+                        } else if (cellFg != runFg || cellBg != runBg || styleAttr != runAttrs || cellUri != runUri) {
+                            runs.add(VtStyledRun(curStart, charStart, runFg, runBg, runAttrs, runUri))
+                            curStart = charStart
+                            runFg = cellFg
+                            runBg = cellBg
+                            runAttrs = styleAttr
+                            runUri = cellUri
+                        }
+                    }
+                    if (isWrappedIntermediate) {
+                        r++
+                    } else {
+                        break
+                    }
+                }
+                if (hasActiveRun && sb.length > curStart) {
+                    runs.add(VtStyledRun(curStart, sb.length, runFg, runBg, runAttrs, runUri))
+                }
+                val text = sb.toString().trimEnd()
+                val trimmedRuns = trimRunsToLength(runs, text.length)
+                out.add(VtLogicalLine(text = text, startVirtualRow = lineStart, endVirtualRow = r, runs = trimmedRuns))
             }
-            out.add(VtLogicalLine(text = sb.toString().trimEnd(), startVirtualRow = lineStart, endVirtualRow = r))
             r++
         }
         return out
+    }
+
+    private fun trimRunsToLength(runs: List<VtStyledRun>, maxLen: Int): List<VtStyledRun> {
+        if (maxLen <= 0 || runs.isEmpty()) return emptyList()
+        val last = runs.last()
+        if (last.endChar <= maxLen) return runs
+        val out = ArrayList<VtStyledRun>(runs.size)
+        for (run in runs) {
+            if (run.startChar >= maxLen) break
+            val end = run.endChar.coerceAtMost(maxLen)
+            if (end > run.startChar) {
+                out.add(if (end == run.endChar) run else run.copy(endChar = end))
+            }
+        }
+        return out
+    }
+
+    private fun internHyperlink(uri: String): Int {
+        if (uri.isEmpty() || uri.length > MAX_HYPERLINK_LENGTH) return 0
+        hyperlinkIndex[uri]?.let { return it }
+        if (hyperlinkList.size >= MAX_HYPERLINKS) return 0
+        hyperlinkList.add(uri)
+        val id = hyperlinkList.size
+        hyperlinkIndex[uri] = id
+        return id
+    }
+
+    private fun resolveHyperlink(linkId: Int): String? {
+        if (linkId <= 0 || linkId > hyperlinkList.size) return null
+        return hyperlinkList[linkId - 1]
     }
 
     private fun scrollbackAt(index: Int): VtRow {
@@ -343,7 +459,7 @@ class VtEmulator(
             state = ParseState.GROUND
             utf8Remaining = 0
             csiBuf.setLength(0)
-            oscBuf.setLength(0)
+            oscLen = 0
             return
         }
 
@@ -373,7 +489,7 @@ class VtEmulator(
                     finishOsc()
                     state = ParseState.GROUND
                 } else {
-                    oscBuf.append('\u001B')
+                    if (oscLen < oscBytes.size) oscBytes[oscLen++] = 0x1B.toByte()
                     state = ParseState.OSC_STRING
                     processOsc(b)
                 }
@@ -433,7 +549,7 @@ class VtEmulator(
                 state = ParseState.CSI_ENTRY
             }
             ']'.code -> {
-                oscBuf.setLength(0)
+                oscLen = 0
                 state = ParseState.OSC_STRING
             }
             'P'.code, '_'.code, '^'.code, 'X'.code -> {
@@ -512,18 +628,27 @@ class VtEmulator(
                 state = ParseState.GROUND
             }
             0x1B -> state = ParseState.OSC_ESC
-            else -> if (oscBuf.length < 4096) oscBuf.append(b.toChar())
+            else -> if (oscLen < oscBytes.size) oscBytes[oscLen++] = b.toByte()
         }
     }
 
     private fun finishOsc() {
-        val raw = oscBuf.toString()
-        oscBuf.setLength(0)
+        val raw = if (oscLen > 0) String(oscBytes, 0, oscLen, Charsets.UTF_8) else ""
+        oscLen = 0
         val sep = raw.indexOf(';')
         if (sep <= 0) return
-        val code = raw.substring(0, sep)
-        if (code == "0" || code == "2") {
-            windowTitle = raw.substring(sep + 1).trim()
+        when (raw.substring(0, sep)) {
+            "0", "2" -> {
+                windowTitle = raw.substring(sep + 1).trim()
+            }
+            "8" -> {
+                // OSC 8 ; params ; URI (ST | BEL) — empty URI closes the active hyperlink
+                val secondSep = raw.indexOf(';', sep + 1)
+                if (secondSep >= 0) {
+                    val uri = raw.substring(secondSep + 1).trim()
+                    curLinkId = if (uri.isEmpty()) 0 else internHyperlink(uri)
+                }
+            }
         }
     }
 
@@ -561,12 +686,12 @@ class VtEmulator(
         }
 
         if (w == 2) {
-            row.setCell(curCol, cp, curFg, curBg, curAttrs or CellAttr.WIDE)
+            row.setCell(curCol, cp, curFg, curBg, curAttrs or CellAttr.WIDE, curLinkId)
             if (curCol + 1 < cols) {
                 if ((row.attrs[curCol + 1] and CellAttr.WIDE) != 0 && curCol + 2 < cols) {
                     row.setCell(curCol + 2, ' '.code, curFg, curBg, 0)
                 }
-                row.setCell(curCol + 1, ' '.code, curFg, curBg, curAttrs or CellAttr.WIDE_CONT)
+                row.setCell(curCol + 1, ' '.code, curFg, curBg, curAttrs or CellAttr.WIDE_CONT, curLinkId)
             }
             if (curCol + 2 >= cols) {
                 curCol = cols - 1
@@ -575,7 +700,7 @@ class VtEmulator(
                 curCol += 2
             }
         } else {
-            row.setCell(curCol, cp, curFg, curBg, curAttrs)
+            row.setCell(curCol, cp, curFg, curBg, curAttrs, curLinkId)
             if (curCol + 1 >= cols) {
                 pendingWrap = true
             } else {
@@ -840,6 +965,7 @@ class VtEmulator(
         curFg = TerminalPalette.COLOR_DEFAULT
         curBg = TerminalPalette.COLOR_DEFAULT
         curAttrs = 0
+        curLinkId = 0
         cursorVisible = true
         appCursorMode = false
         bracketedPasteMode = false
@@ -855,6 +981,8 @@ class VtEmulator(
     private fun hardResetInternal() {
         usingAlt = false
         softResetInternal()
+        hyperlinkList.clear()
+        hyperlinkIndex.clear()
         clearScrollback()
         for (r in 0 until rows) {
             mainGrid[r].clear()
@@ -867,5 +995,12 @@ class VtEmulator(
     private fun parseIntParams(s: String): List<Int> {
         if (s.isEmpty()) return emptyList()
         return s.split(';').map { it.toIntOrNull() ?: 0 }
+    }
+
+    private companion object {
+        const val STYLE_ATTR_MASK = CellAttr.BOLD or CellAttr.DIM or CellAttr.ITALIC or
+            CellAttr.UNDERLINE or CellAttr.INVERSE or CellAttr.STRIKE
+        const val MAX_HYPERLINKS = 4096
+        const val MAX_HYPERLINK_LENGTH = 2048
     }
 }

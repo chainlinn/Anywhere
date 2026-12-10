@@ -25,7 +25,12 @@ class VtRow(cols: Int) {
         private set
     var attrs = IntArray(cols)
         private set
+    /** Lazily allocated per-cell OSC 8 hyperlink ID (`0` = none). Remains null on rows with no links (0 bytes overhead). */
+    var linkIds: IntArray? = null
+        private set
     var wrapped: Boolean = false
+
+    fun linkIdAt(col: Int): Int = if (col in 0 until cols) (linkIds?.get(col) ?: 0) else 0
 
     fun clear(fromCol: Int = 0, toColExclusive: Int = cols, fillBg: Int = TerminalPalette.COLOR_DEFAULT) {
         val s = fromCol.coerceIn(0, cols)
@@ -36,25 +41,40 @@ class VtRow(cols: Int) {
             bg[i] = fillBg
             attrs[i] = 0
         }
-        if (s == 0 && e == cols) wrapped = false
+        if (s == 0 && e == cols) {
+            wrapped = false
+            linkIds = null
+        } else {
+            linkIds?.let { links ->
+                for (i in s until e) links[i] = 0
+            }
+        }
     }
 
-    fun setCell(col: Int, cp: Int, fgColor: Int, bgColor: Int, attr: Int) {
+    fun setCell(col: Int, cp: Int, fgColor: Int, bgColor: Int, attr: Int, linkId: Int = 0) {
         if (col !in 0 until cols) return
         codepoints[col] = cp
         fg[col] = fgColor
         bg[col] = bgColor
         attrs[col] = attr
+        if (linkId != 0) {
+            val links = linkIds ?: IntArray(cols).also { linkIds = it }
+            links[col] = linkId
+        } else {
+            linkIds?.set(col, 0)
+        }
     }
 
     fun insertChars(at: Int, count: Int, fillBg: Int) {
         if (at !in 0 until cols || count <= 0) return
         val n = count.coerceAtMost(cols - at)
+        val links = linkIds
         for (i in cols - 1 downTo at + n) {
             codepoints[i] = codepoints[i - n]
             fg[i] = fg[i - n]
             bg[i] = bg[i - n]
             attrs[i] = attrs[i - n]
+            if (links != null) links[i] = links[i - n]
         }
         clear(at, at + n, fillBg)
     }
@@ -62,11 +82,13 @@ class VtRow(cols: Int) {
     fun deleteChars(at: Int, count: Int, fillBg: Int) {
         if (at !in 0 until cols || count <= 0) return
         val n = count.coerceAtMost(cols - at)
+        val links = linkIds
         for (i in at until cols - n) {
             codepoints[i] = codepoints[i + n]
             fg[i] = fg[i + n]
             bg[i] = bg[i + n]
             attrs[i] = attrs[i + n]
+            if (links != null) links[i] = links[i + n]
         }
         clear(cols - n, cols, fillBg)
     }
@@ -78,6 +100,9 @@ class VtRow(cols: Int) {
         fg = IntArray(newCols) { if (it < copyLen) fg[it] else TerminalPalette.COLOR_DEFAULT }
         bg = IntArray(newCols) { if (it < copyLen) bg[it] else TerminalPalette.COLOR_DEFAULT }
         attrs = IntArray(newCols) { if (it < copyLen) attrs[it] else 0 }
+        linkIds?.let { oldLinks ->
+            linkIds = IntArray(newCols) { if (it < copyLen) oldLinks[it] else 0 }
+        }
         cols = newCols
     }
 
@@ -86,6 +111,7 @@ class VtRow(cols: Int) {
         System.arraycopy(fg, 0, dst.fg, 0, cols)
         System.arraycopy(bg, 0, dst.bg, 0, cols)
         System.arraycopy(attrs, 0, dst.attrs, 0, cols)
+        linkIds?.let { srcLinks -> dst.linkIds = srcLinks.copyOf() }
         dst.wrapped = wrapped
     }
 
@@ -116,11 +142,22 @@ class VtRow(cols: Int) {
     }
 }
 
+/** Contiguous ANSI-styled span within a logical line's [VtLogicalLine.text] (`[startChar..endChar)` UTF-16). */
+data class VtStyledRun(
+    val startChar: Int,
+    val endChar: Int,
+    val fg: Int,
+    val bg: Int,
+    val attrs: Int,
+    val hyperlinkUri: String? = null,
+)
+
 /** A single unwrapped logical line spanning `[startVirtualRow..endVirtualRow]` in the terminal buffer. */
 data class VtLogicalLine(
     val text: String,
     val startVirtualRow: Int,
     val endVirtualRow: Int,
+    val runs: List<VtStyledRun> = emptyList(),
 )
 
 /** Frozen logical-line snapshot centered on a user's long-press row for native OS text selection & copy. */
@@ -128,6 +165,7 @@ data class VtLogicalTextSnapshot(
     val lines: List<VtLogicalLine>,
     val focusedLineIndex: Int,
     val visibleScreenText: String,
+    val focusedHyperlinkUri: String? = null,
 )
 
 /**

@@ -143,4 +143,37 @@ class VtEmulatorTest {
         assertEquals(1, snap.focusedLineIndex)
         assertTrue(snap.visibleScreenText.contains(longUrl))
     }
+
+    @Test
+    fun parsesOsc8HyperlinksOnChineseWideCharsAndPreservesStyledRuns() {
+        val vt = VtEmulator(initialCols = 50, initialRows = 6)
+        val uri = "http://localhost:8080/review?tab=diff"
+        val stream = "● 已加好。刷新\u001B[38;2;138;180;248m\u001B]8;;$uri\u001B\\展开对照审查页\u001B]8;;\u001B\\\u001B[0m，点「标记已审查」。\r\n普通行"
+        vt.feed(stream.toByteArray(StandardCharsets.UTF_8))
+
+        // Row 0 has lazy linkIds allocated on the wide CJK link cells; row 1 remains null (0 overhead)
+        val rawSnap = vt.snapshot()
+        assertTrue(rawSnap.lines[0].linkIds != null)
+        assertTrue(rawSnap.lines[1].linkIds == null)
+
+        // Long-press right on "展" (col 14: "● "(3 cols? wait ●=1/2 + space + 5 CJK chars = ~12 cols))
+        // Find first cell with non-zero linkId dynamically to test exact cell targeting
+        val linkCol = (0 until rawSnap.cols).first { rawSnap.lines[0].linkIdAt(it) != 0 }
+        val logical = vt.extractLogicalSnapshot(centerVirtualRow = 0, centerCol = linkCol)
+
+        assertEquals(uri, logical.focusedHyperlinkUri)
+        val line = logical.lines[0]
+        assertEquals("● 已加好。刷新展开对照审查页，点「标记已审查」。", line.text)
+        val linkRun = line.runs.firstOrNull { it.hyperlinkUri == uri }
+        assertTrue("Expected OSC 8 styled run in ${line.runs}", linkRun != null)
+        assertEquals("展开对照审查页", line.text.substring(linkRun!!.startChar, linkRun.endChar))
+        assertEquals(TerminalPalette.packRgb(138, 180, 248), linkRun.fg)
+    }
+
+    @Test
+    fun oscWindowTitleDecodesUtf8ChineseCleanly() {
+        val vt = VtEmulator(initialCols = 40, initialRows = 4)
+        vt.feed("\u001B]2;终端·对照审查\u0007hello".toByteArray(StandardCharsets.UTF_8))
+        assertEquals("终端·对照审查", vt.snapshot().title)
+    }
 }
