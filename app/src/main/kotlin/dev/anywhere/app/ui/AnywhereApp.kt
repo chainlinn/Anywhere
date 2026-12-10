@@ -132,6 +132,7 @@ fun AnywhereApp(repository: AnywhereRepository) {
                         onFontSpChange = { sp -> repository.setTerminalFontSp(sp) },
                         onInterrupt = { repository.interruptActiveTerminal() },
                         onKill = { repository.killTerminal(activeTerminal.globalKey) },
+                        onShowToast = { msg -> repository.showToast(msg) },
                     )
                 } else {
                     Box(

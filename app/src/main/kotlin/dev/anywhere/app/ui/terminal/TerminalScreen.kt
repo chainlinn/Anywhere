@@ -60,6 +60,7 @@ import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.KeyboardArrowUp
 import androidx.compose.material.icons.rounded.KeyboardHide
 import androidx.compose.material.icons.rounded.MoreVert
+import androidx.compose.material.icons.rounded.SelectAll
 import androidx.compose.material.icons.rounded.StopCircle
 import androidx.compose.material.icons.rounded.ZoomOutMap
 import androidx.compose.material3.CircularProgressIndicator
@@ -122,12 +123,14 @@ import dev.anywhere.app.ui.theme.LocalAnywhereColors
 import dev.anywhere.core.vt.CellAttr
 import dev.anywhere.core.vt.SpecialKey
 import dev.anywhere.core.vt.TerminalPalette
+import dev.anywhere.core.vt.VtLogicalTextSnapshot
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlin.math.abs
 import kotlin.math.ceil
 import kotlin.math.floor
+import kotlin.math.hypot
 import kotlin.math.roundToInt
 
 private class FontFamilyCache(
@@ -171,10 +174,12 @@ fun TerminalScreen(
     onFontSpChange: (Float) -> Unit,
     onInterrupt: () -> Unit,
     onKill: () -> Unit,
+    onShowToast: (String) -> Unit,
 ) {
     val c = LocalAnywhereColors.current
     val context = LocalContext.current
     val density = LocalDensity.current
+    val haptic = LocalHapticFeedback.current
     val scope = rememberCoroutineScope()
     val vtPalette = if (darkTheme) TerminalPalette.Obsidian else TerminalPalette.CoastalLinen
 
@@ -192,6 +197,7 @@ fun TerminalScreen(
     var dpadOpen by remember { mutableStateOf(false) }
     var menuExpanded by remember { mutableStateOf(false) }
     var confirmKillOpen by remember { mutableStateOf(false) }
+    var copyOverlaySnapshot by remember(terminal.globalKey) { mutableStateOf<VtLogicalTextSnapshot?>(null) }
     var canvasSize by remember { mutableStateOf(IntSize.Zero) }
 
     // 2D Camera state (read inside Canvas DrawScope -> ZERO recompositions on pan/zoom/stream!)
@@ -302,6 +308,7 @@ fun TerminalScreen(
         else -> c.dim
     }
 
+    Box(modifier = Modifier.fillMaxSize()) {
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -455,12 +462,31 @@ fun TerminalScreen(
                         },
                     )
                     DropdownMenuItem(
+                        text = { Text("自由选字 / 复制", color = c.foreground, fontSize = 13.sp) },
+                        leadingIcon = { Icon(Icons.Rounded.SelectAll, null, tint = c.accent, modifier = Modifier.size(18.dp)) },
+                        onClick = {
+                            menuExpanded = false
+                            val (_, rows, sbCount) = terminal.emulator.metrics()
+                            val effScale = if (terminal.fitPhoneMode) 1f else wideScale.value
+                            val cellH = (baseCellH * effScale).coerceAtLeast(1f)
+                            val totalLines = sbCount + rows
+                            val totalContentH = totalLines * cellH
+                            val maxScrollBottom = (totalContentH - viewportH).coerceAtLeast(0f)
+                            val clampedScroll = scrollFromBottomPx.value.coerceIn(0f, maxScrollBottom)
+                            val bottomVirtualRow = floor((totalContentH - clampedScroll - cellH * 0.5f) / cellH)
+                                .toInt()
+                                .coerceIn(0, (totalLines - 1).coerceAtLeast(0))
+                            copyOverlaySnapshot = terminal.emulator.extractLogicalSnapshot(centerVirtualRow = bottomVirtualRow, radiusRows = 110)
+                        },
+                    )
+                    DropdownMenuItem(
                         text = { Text("复制当前屏幕文本", color = c.foreground, fontSize = 13.sp) },
                         leadingIcon = { Icon(Icons.Rounded.ContentCopy, null, tint = c.muted, modifier = Modifier.size(18.dp)) },
                         onClick = {
                             menuExpanded = false
                             val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
                             cm?.setPrimaryClip(ClipData.newPlainText("Terminal Screen", terminal.emulator.dumpVisibleText()))
+                            onShowToast("已复制当前屏幕")
                         },
                     )
                     HorizontalDivider(color = c.border)
@@ -487,6 +513,7 @@ fun TerminalScreen(
                 .pointerInput(terminal.globalKey, terminal.fitPhoneMode, baseCellW, baseCellH, viewportW, viewportH) {
                     val decay = exponentialDecay<Float>(frictionMultiplier = 2.2f)
                     val wheelStepPx = with(density) { 18.dp.toPx() }.coerceAtLeast(16f)
+                    val longPressSlopPx = with(density) { 8.dp.toPx() }
 
                     fun pointerCell(pos: Offset, cols: Int, rows: Int, effScale: Float): Pair<Int, Int> {
                         val c = (floor(((pos.x - padHPx) + (if (terminal.fitPhoneMode) 0f else camX.value)) / (baseCellW * effScale)).toInt() + 1)
@@ -505,6 +532,7 @@ fun TerminalScreen(
                         var lastPos = downPos
                         var moved = false
                         var multiTouched = false
+                        var longPressTriggered = false
                         var wheelCarryPx = 0f
                         var localScrollY = scrollFromBottomPx.value
                         val velocityTracker = VelocityTracker()
@@ -515,95 +543,136 @@ fun TerminalScreen(
                             scrollFromBottomPx.stop()
                         }
 
-                        var currentFont = fontSp
-                        while (true) {
-                            val event = awaitPointerEvent()
-                            val active = event.changes.filter { it.pressed }
-                            if (active.isEmpty()) break
-
-                            val (cols, rows, sbCount) = terminal.emulator.metrics()
-                            val totalLines = sbCount + rows
-
-                            if (active.size >= 2) {
-                                multiTouched = true
-                                moved = true
-                                val zoom = event.calculateZoom()
-                                val pan = event.calculatePan()
-                                val centroid = event.calculateCentroid(useCurrent = true)
-
-                                if (!terminal.fitPhoneMode) {
-                                    // Desktop Wide Mode: Centroid-anchored smooth 2D zoom (Panorama <-> 1.85x)
-                                    val minS = computeMinWideScale(cols)
-                                    val oldS = wideScale.value
-                                    val newS = (oldS * zoom).coerceIn(minS, 1.85f)
-                                    val ratio = newS / oldS
-                                    val focalX = (centroid.x - padHPx).coerceAtLeast(0f)
-                                    val maxX = (cols * baseCellW * newS - viewportW).coerceAtLeast(0f)
-                                    val nextX = ((camX.value + focalX) * ratio - focalX - pan.x).coerceIn(0f, maxX)
-
-                                    val maxY = (totalLines * baseCellH * newS - viewportH).coerceAtLeast(0f)
-                                    val nextScroll = (localScrollY * ratio + pan.y).coerceIn(0f, maxY)
-                                    localScrollY = nextScroll
-
-                                    scope.launch {
-                                        wideScale.snapTo(newS)
-                                        camX.snapTo(nextX)
-                                        scrollFromBottomPx.snapTo(nextScroll)
-                                    }
-                                    pokeScrollIndicators()
-                                } else if (abs(zoom - 1f) > 0.01f) {
-                                    // Fit Phone Mode: Live font size pinch + debounced single RESIZE
-                                    currentFont = (currentFont * zoom).coerceIn(9.5f, 20f)
-                                    onFontSpChange(currentFont)
-                                    resizeDebounceJob?.cancel()
-                                    resizeDebounceJob = scope.launch {
-                                        delay(140L)
-                                        onResize(phoneCols, phoneRows)
-                                    }
-                                }
-                                event.changes.forEach { if (it.positionChanged()) it.consume() }
-                            } else {
-                                val change = active.first()
-                                lastPos = change.position
-                                val delta = change.position - change.previousPosition
-                                if (abs(delta.x) > 1.5f || abs(delta.y) > 1.5f) moved = true
-                                if (moved && !multiTouched) {
-                                    velocityTracker.addPosition(change.uptimeMillis, change.position)
-                                    val effScale = if (terminal.fitPhoneMode) 1f else wideScale.value
-                                    val maxX = if (terminal.fitPhoneMode) 0f else (cols * baseCellW * effScale - viewportW).coerceAtLeast(0f)
-                                    val maxY = (totalLines * baseCellH * effScale - viewportH).coerceAtLeast(0f)
-
-                                    val nextX = (camX.value - delta.x).coerceIn(0f, maxX)
-                                    val rawNextScroll = localScrollY + delta.y
-                                    val clampedNextScroll = rawNextScroll.coerceIn(0f, maxY)
-                                    val overflowY = rawNextScroll - clampedNextScroll
-                                    localScrollY = clampedNextScroll
-
-                                    scope.launch {
-                                        if (!terminal.fitPhoneMode) camX.snapTo(nextX)
-                                        scrollFromBottomPx.snapTo(clampedNextScroll)
-                                    }
-
-                                    // Seamless overflow scroll -> SGR Mouse Wheel for alt-screen TUIs (Claude Code, Pi, tmux, vim)
-                                    val (usingAlt, mouseTracking, _) = terminal.emulator.scrollModes()
-                                    val remoteScrollable = usingAlt || mouseTracking
-                                    if (remoteScrollable && abs(overflowY) > 0.01f && abs(delta.y) >= abs(delta.x) * 0.65f) {
-                                        wheelCarryPx += overflowY
-                                        val (pCol, pRow) = pointerCell(change.position, cols, rows, effScale)
-                                        while (wheelCarryPx >= wheelStepPx) {
-                                            wheelCarryPx -= wheelStepPx
-                                            onSendMouseWheel(true, pCol, pRow)
-                                        }
-                                        while (wheelCarryPx <= -wheelStepPx) {
-                                            wheelCarryPx += wheelStepPx
-                                            onSendMouseWheel(false, pCol, pRow)
-                                        }
-                                    }
-                                    pokeScrollIndicators()
-                                    change.consume()
-                                }
+                        // Zero-overhead stationary long-press (~360ms): opens Smart Copy Overlay anchored to exact row
+                        val longPressJob = scope.launch {
+                            delay(360L)
+                            if (!moved && !multiTouched) {
+                                longPressTriggered = true
+                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                val (_, r, sb) = terminal.emulator.metrics()
+                                val effScale = if (terminal.fitPhoneMode) 1f else wideScale.value
+                                val cellH = (baseCellH * effScale).coerceAtLeast(1f)
+                                val totalLines = sb + r
+                                val totalContentH = totalLines * cellH
+                                val maxScrollBottom = (totalContentH - viewportH).coerceAtLeast(0f)
+                                val clampedScroll = scrollFromBottomPx.value.coerceIn(0f, maxScrollBottom)
+                                val topVirtualY = (totalContentH - viewportH - clampedScroll).coerceAtLeast(0f)
+                                val hitRow = floor((topVirtualY + (downPos.y - padVPx).coerceAtLeast(0f)) / cellH)
+                                    .toInt()
+                                    .coerceIn(0, (totalLines - 1).coerceAtLeast(0))
+                                copyOverlaySnapshot = terminal.emulator.extractLogicalSnapshot(centerVirtualRow = hitRow, radiusRows = 110)
                             }
                         }
+
+                        var currentFont = fontSp
+                        try {
+                            while (true) {
+                                val event = awaitPointerEvent()
+                                if (longPressTriggered) {
+                                    event.changes.forEach { it.consume() }
+                                    if (event.changes.none { it.pressed }) break
+                                    continue
+                                }
+                                val active = event.changes.filter { it.pressed }
+                                if (active.isEmpty()) break
+
+                                val (cols, rows, sbCount) = terminal.emulator.metrics()
+                                val totalLines = sbCount + rows
+
+                                if (active.size >= 2) {
+                                    longPressJob.cancel()
+                                    multiTouched = true
+                                    moved = true
+                                    val zoom = event.calculateZoom()
+                                    val pan = event.calculatePan()
+                                    val centroid = event.calculateCentroid(useCurrent = true)
+
+                                    if (!terminal.fitPhoneMode) {
+                                        // Desktop Wide Mode: Centroid-anchored smooth 2D zoom (Panorama <-> 1.85x)
+                                        val minS = computeMinWideScale(cols)
+                                        val oldS = wideScale.value
+                                        val newS = (oldS * zoom).coerceIn(minS, 1.85f)
+                                        val ratio = newS / oldS
+                                        val focalX = (centroid.x - padHPx).coerceAtLeast(0f)
+                                        val maxX = (cols * baseCellW * newS - viewportW).coerceAtLeast(0f)
+                                        val nextX = ((camX.value + focalX) * ratio - focalX - pan.x).coerceIn(0f, maxX)
+
+                                        val maxY = (totalLines * baseCellH * newS - viewportH).coerceAtLeast(0f)
+                                        val nextScroll = (localScrollY * ratio + pan.y).coerceIn(0f, maxY)
+                                        localScrollY = nextScroll
+
+                                        scope.launch {
+                                            wideScale.snapTo(newS)
+                                            camX.snapTo(nextX)
+                                            scrollFromBottomPx.snapTo(nextScroll)
+                                        }
+                                        pokeScrollIndicators()
+                                    } else if (abs(zoom - 1f) > 0.01f) {
+                                        // Fit Phone Mode: Live font size pinch + debounced single RESIZE
+                                        currentFont = (currentFont * zoom).coerceIn(9.5f, 20f)
+                                        onFontSpChange(currentFont)
+                                        resizeDebounceJob?.cancel()
+                                        resizeDebounceJob = scope.launch {
+                                            delay(140L)
+                                            onResize(phoneCols, phoneRows)
+                                        }
+                                    }
+                                    event.changes.forEach { if (it.positionChanged()) it.consume() }
+                                } else {
+                                    val change = active.first()
+                                    lastPos = change.position
+                                    val delta = change.position - change.previousPosition
+                                    if (!moved && hypot(change.position.x - downPos.x, change.position.y - downPos.y) > longPressSlopPx) {
+                                        longPressJob.cancel()
+                                    }
+                                    if (abs(delta.x) > 1.5f || abs(delta.y) > 1.5f) {
+                                        if (hypot(change.position.x - downPos.x, change.position.y - downPos.y) > longPressSlopPx * 0.65f) {
+                                            moved = true
+                                            longPressJob.cancel()
+                                        }
+                                    }
+                                    if (moved && !multiTouched) {
+                                        velocityTracker.addPosition(change.uptimeMillis, change.position)
+                                        val effScale = if (terminal.fitPhoneMode) 1f else wideScale.value
+                                        val maxX = if (terminal.fitPhoneMode) 0f else (cols * baseCellW * effScale - viewportW).coerceAtLeast(0f)
+                                        val maxY = (totalLines * baseCellH * effScale - viewportH).coerceAtLeast(0f)
+
+                                        val nextX = (camX.value - delta.x).coerceIn(0f, maxX)
+                                        val rawNextScroll = localScrollY + delta.y
+                                        val clampedNextScroll = rawNextScroll.coerceIn(0f, maxY)
+                                        val overflowY = rawNextScroll - clampedNextScroll
+                                        localScrollY = clampedNextScroll
+
+                                        scope.launch {
+                                            if (!terminal.fitPhoneMode) camX.snapTo(nextX)
+                                            scrollFromBottomPx.snapTo(clampedNextScroll)
+                                        }
+
+                                        // Seamless overflow scroll -> SGR Mouse Wheel for alt-screen TUIs (Claude Code, Pi, tmux, vim)
+                                        val (usingAlt, mouseTracking, _) = terminal.emulator.scrollModes()
+                                        val remoteScrollable = usingAlt || mouseTracking
+                                        if (remoteScrollable && abs(overflowY) > 0.01f && abs(delta.y) >= abs(delta.x) * 0.65f) {
+                                            wheelCarryPx += overflowY
+                                            val (pCol, pRow) = pointerCell(change.position, cols, rows, effScale)
+                                            while (wheelCarryPx >= wheelStepPx) {
+                                                wheelCarryPx -= wheelStepPx
+                                                onSendMouseWheel(true, pCol, pRow)
+                                            }
+                                            while (wheelCarryPx <= -wheelStepPx) {
+                                                wheelCarryPx += wheelStepPx
+                                                onSendMouseWheel(false, pCol, pRow)
+                                            }
+                                        }
+                                        pokeScrollIndicators()
+                                        change.consume()
+                                    }
+                                }
+                            }
+                        } finally {
+                            longPressJob.cancel()
+                        }
+
+                        if (longPressTriggered) return@awaitEachGesture
 
                         // On finger up: inertial fling OR remote wheel coasting OR double-tap smart zoom toggle!
                         if (!moved && !multiTouched) {
@@ -1026,6 +1095,22 @@ fun TerminalScreen(
                 }
             }
         }
+    }
+
+    // Zero-overhead Apple Smoked-Glass Smart Copy Overlay (triggered on stationary long-press or overflow menu)
+    AnimatedVisibility(
+        visible = copyOverlaySnapshot != null,
+        enter = fadeIn(tween(150)),
+        exit = fadeOut(tween(120)),
+    ) {
+        copyOverlaySnapshot?.let { snap ->
+            TerminalSmartCopyOverlay(
+                snapshot = snap,
+                onDismiss = { copyOverlaySnapshot = null },
+                onShowToast = onShowToast,
+            )
+        }
+    }
     }
 
     // Apple Liquid Glass safety confirmation dialog for Kill Process

@@ -222,7 +222,82 @@ class VtEmulator(
     }
 
     fun dumpVisibleText(): String = synchronized(lock) {
-        grid.joinToString("\n") { it.toPlainString() }.trimEnd()
+        unwrapRowRange(
+            startRow = if (usingAlt) 0 else sbCount,
+            endRowInclusive = (if (usingAlt) 0 else sbCount) + rows - 1,
+        ).joinToString("\n") { it.text }.trimEnd()
+    }
+
+    /**
+     * Extracts a frozen logical-line snapshot centered on [centerVirtualRow], automatically unwrapping
+     * soft-wrapped rows (`VtRow.wrapped`) so long URLs, commands, and Chinese paragraphs copy cleanly.
+     */
+    fun extractLogicalSnapshot(centerVirtualRow: Int, radiusRows: Int = 110): VtLogicalTextSnapshot = synchronized(lock) {
+        val sbSize = if (usingAlt) 0 else sbCount
+        val total = sbSize + rows
+        if (total <= 0) {
+            return VtLogicalTextSnapshot(emptyList(), -1, "")
+        }
+        val clampedCenter = centerVirtualRow.coerceIn(0, total - 1)
+        var start = (clampedCenter - radiusRows).coerceAtLeast(0)
+        var end = (clampedCenter + radiusRows).coerceAtMost(total - 1)
+
+        // Expand slightly across wrapped boundaries so we never slice a soft-wrapped logical line in half
+        while (start > 0 && rowAtVirtual(start - 1, sbSize).wrapped) start--
+        while (end < total - 1 && rowAtVirtual(end, sbSize).wrapped) end++
+
+        val allLines = unwrapRowRange(start, end)
+        // Trim trailing blank rows after the last non-blank line while keeping focused line intact
+        var lastUseful = allLines.indexOfLast { it.text.isNotEmpty() }
+        val focusRawIdx = allLines.indexOfFirst { clampedCenter in it.startVirtualRow..it.endVirtualRow }
+        if (focusRawIdx > lastUseful) lastUseful = focusRawIdx
+        val trimmed = if (lastUseful >= 0) allLines.subList(0, lastUseful + 1) else emptyList()
+        val focusedIdx = if (focusRawIdx in trimmed.indices) focusRawIdx else trimmed.lastIndex
+
+        val visibleText = unwrapRowRange(sbSize, total - 1)
+            .joinToString("\n") { it.text }
+            .trimEnd()
+
+        VtLogicalTextSnapshot(
+            lines = trimmed,
+            focusedLineIndex = focusedIdx,
+            visibleScreenText = visibleText,
+        )
+    }
+
+    private fun rowAtVirtual(virtualRow: Int, sbSize: Int): VtRow {
+        return if (virtualRow < sbSize) {
+            scrollbackAt(virtualRow)
+        } else {
+            grid[(virtualRow - sbSize).coerceIn(0, rows - 1)]
+        }
+    }
+
+    private fun unwrapRowRange(startRow: Int, endRowInclusive: Int): List<VtLogicalLine> {
+        val sbSize = if (usingAlt) 0 else sbCount
+        val total = sbSize + rows
+        if (total <= 0 || startRow > endRowInclusive) return emptyList()
+        val s = startRow.coerceIn(0, total - 1)
+        val e = endRowInclusive.coerceIn(s, total - 1)
+        val out = ArrayList<VtLogicalLine>((e - s + 1).coerceAtLeast(8))
+        var r = s
+        while (r <= e) {
+            val lineStart = r
+            val sb = StringBuilder(cols)
+            while (true) {
+                val row = rowAtVirtual(r, sbSize)
+                if (row.wrapped && r < e) {
+                    sb.append(row.toRawWidthString())
+                    r++
+                } else {
+                    sb.append(row.toPlainString())
+                    break
+                }
+            }
+            out.add(VtLogicalLine(text = sb.toString().trimEnd(), startVirtualRow = lineStart, endVirtualRow = r))
+            r++
+        }
+        return out
     }
 
     private fun scrollbackAt(index: Int): VtRow {

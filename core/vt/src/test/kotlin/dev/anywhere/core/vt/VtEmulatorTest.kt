@@ -127,4 +127,20 @@ class VtEmulatorTest {
         val firstRow = vt.readViewport(0, 1).lines[0].toPlainString()
         assertEquals("LINE-1", firstRow)
     }
+
+    @Test
+    fun extractLogicalSnapshotUnwrapsSoftWrappedLongUrlAndLocatesFocusLine() {
+        val vt = VtEmulator(initialCols = 16, initialRows = 6)
+        val longUrl = "https://github.com/chainlinn/Anywhere/releases/tag/v0.1.3"
+        vt.feed("Header line\r\n$longUrl\r\nFooter line".toByteArray(StandardCharsets.UTF_8))
+
+        // Long URL spans virtual rows 1..4 on a 16-col screen; long-pressing row 2 should anchor to the joined URL line!
+        val snap = vt.extractLogicalSnapshot(centerVirtualRow = 2, radiusRows = 20)
+        assertEquals(3, snap.lines.size)
+        assertEquals("Header line", snap.lines[0].text)
+        assertEquals(longUrl, snap.lines[1].text)
+        assertEquals("Footer line", snap.lines[2].text)
+        assertEquals(1, snap.focusedLineIndex)
+        assertTrue(snap.visibleScreenText.contains(longUrl))
+    }
 }

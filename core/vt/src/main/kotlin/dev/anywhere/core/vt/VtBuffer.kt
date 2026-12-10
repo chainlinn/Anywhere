@@ -103,7 +103,32 @@ class VtRow(cols: Int) {
         }
         return sb.toString()
     }
+
+    /** Preserves trailing spaces across intermediate auto-wrapped rows so words do not fuse on unwrap. */
+    fun toRawWidthString(): String {
+        val sb = StringBuilder(cols)
+        for (i in 0 until cols) {
+            if ((attrs[i] and CellAttr.WIDE_CONT) != 0) continue
+            val cp = codepoints[i]
+            if (cp in 0..0x10FFFF) sb.appendCodePoint(cp)
+        }
+        return sb.toString()
+    }
 }
+
+/** A single unwrapped logical line spanning `[startVirtualRow..endVirtualRow]` in the terminal buffer. */
+data class VtLogicalLine(
+    val text: String,
+    val startVirtualRow: Int,
+    val endVirtualRow: Int,
+)
+
+/** Frozen logical-line snapshot centered on a user's long-press row for native OS text selection & copy. */
+data class VtLogicalTextSnapshot(
+    val lines: List<VtLogicalLine>,
+    val focusedLineIndex: Int,
+    val visibleScreenText: String,
+)
 
 /**
  * Immutable frame snapshot read by the 120Hz Compose Canvas renderer without holding the emulator lock.
