@@ -50,3 +50,13 @@ class HostKeyChangedException(
     val expectedSha256: String,
     val actualSha256: String,
 ) : IOException("SSH HOST KEY CHANGED for $host:$port! Expected $expectedSha256, got $actualSha256")
+
+/**
+ * Thrown on permanent SSH authentication failure (wrong password or rejected public key).
+ * Callers must pause auto-reconnect instead of looping and triggering server-side fail2ban.
+ */
+class SshAuthenticationException(
+    val endpoint: String,
+    message: String,
+    cause: Throwable? = null,
+) : IOException(message, cause)

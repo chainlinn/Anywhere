@@ -40,4 +40,9 @@ class MainActivity : ComponentActivity() {
             AnywhereApp(repository = repository)
         }
     }
+
+    override fun onResume() {
+        super.onResume()
+        (application as AnywhereApplication).repository.onAppForegroundResumed()
+    }
 }

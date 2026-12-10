@@ -29,8 +29,9 @@ class KeepAliveService : Service() {
         }
         ensureChannel()
         val online = intent?.getIntExtra(EXTRA_ONLINE, 0) ?: 0
+        val reconnecting = intent?.getIntExtra(EXTRA_RECONNECTING, 0) ?: 0
         val pending = intent?.getIntExtra(EXTRA_PENDING, 0) ?: 0
-        startForeground(NOTIFICATION_ID, buildNotification(online, pending))
+        startForeground(NOTIFICATION_ID, buildNotification(online, reconnecting, pending))
         return START_STICKY
     }
 
@@ -48,7 +49,7 @@ class KeepAliveService : Service() {
         mgr.createNotificationChannel(channel)
     }
 
-    private fun buildNotification(online: Int, pending: Int): Notification {
+    private fun buildNotification(online: Int, reconnecting: Int, pending: Int): Notification {
         val openIntent = PendingIntent.getActivity(
             this,
             0,
@@ -57,8 +58,17 @@ class KeepAliveService : Service() {
             },
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
-        val title = if (pending > 0) "Anywhere · $pending 项待处理" else "Anywhere · 此刻"
-        val body = if (online > 0) "$online 个节点已就绪 · 实时同步动态" else "等待连接节点…"
+        val title = when {
+            pending > 0 -> "Anywhere · $pending 项待处理"
+            online <= 0 && reconnecting > 0 -> "Anywhere · 正在重连"
+            else -> "Anywhere · 此刻"
+        }
+        val body = when {
+            online > 0 && reconnecting > 0 -> "$online 个节点在线 · $reconnecting 个重连中"
+            online > 0 -> "$online 个节点已就绪 · 实时同步动态"
+            reconnecting > 0 -> "$reconnecting 个节点重连中，恢复后自动同步"
+            else -> "等待连接节点…"
+        }
 
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_launcher_foreground)
@@ -75,32 +85,41 @@ class KeepAliveService : Service() {
         private const val NOTIFICATION_ID = 4109
         private const val ACTION_STOP = "dev.anywhere.STOP"
         private const val EXTRA_ONLINE = "online"
+        private const val EXTRA_RECONNECTING = "reconnecting"
         private const val EXTRA_PENDING = "pending"
 
         @Volatile
         private var lastOnline: Int = -1
         @Volatile
+        private var lastReconnecting: Int = -1
+        @Volatile
         private var lastPending: Int = -1
 
-        fun sync(context: Context, onlineCount: Int, pendingCount: Int) {
+        fun sync(context: Context, onlineCount: Int, reconnectingCount: Int, pendingCount: Int) {
             // Skip redundant Binder IPC / NotificationManager churn when counts haven't changed
-            if (onlineCount == lastOnline && pendingCount == lastPending) return
-            lastOnline = onlineCount
-            lastPending = pendingCount
-            runCatching {
-                if (onlineCount <= 0) {
+            if (onlineCount == lastOnline && reconnectingCount == lastReconnecting && pendingCount == lastPending) return
+            val applied = runCatching {
+                // Keep foreground service alive during transient reconnects so Android 12+/ColorOS
+                // does not freeze the process or block foreground service restart when network returns!
+                if (onlineCount <= 0 && reconnectingCount <= 0) {
                     val stop = Intent(context, KeepAliveService::class.java).setAction(ACTION_STOP)
                     context.startService(stop)
-                    return
+                    return@runCatching
                 }
                 val intent = Intent(context, KeepAliveService::class.java)
                     .putExtra(EXTRA_ONLINE, onlineCount)
+                    .putExtra(EXTRA_RECONNECTING, reconnectingCount)
                     .putExtra(EXTRA_PENDING, pendingCount)
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                     context.startForegroundService(intent)
                 } else {
                     context.startService(intent)
                 }
+            }.isSuccess
+            if (applied) {
+                lastOnline = onlineCount
+                lastReconnecting = reconnectingCount
+                lastPending = pendingCount
             }
         }
     }

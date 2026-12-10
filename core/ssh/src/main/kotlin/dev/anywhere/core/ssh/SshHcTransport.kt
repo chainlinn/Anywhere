@@ -1,17 +1,23 @@
 package dev.anywhere.core.ssh
 
 import dev.anywhere.core.protocol.ByteTransport
+import net.schmizz.keepalive.KeepAliveRunner
 import net.schmizz.sshj.DefaultConfig
 import net.schmizz.sshj.SSHClient
 import net.schmizz.sshj.connection.channel.direct.Session
 import net.schmizz.sshj.transport.verification.HostKeyVerifier
+import net.schmizz.sshj.userauth.UserAuthException
 import net.schmizz.sshj.userauth.password.PasswordUtils
+import java.io.Closeable
 import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
+import java.net.InetAddress
+import java.net.Socket
 import java.security.PublicKey
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
+import javax.net.SocketFactory
 import kotlin.concurrent.thread
 
 /**
@@ -38,6 +44,10 @@ class SshHcTransport private constructor(
 
     override fun stderrPreview(): String = stderrRef.get()
 
+    override fun enterStreamingMode() {
+        runCatching { ssh.timeout = STREAMING_TIMEOUT_MS }
+    }
+
     override fun close() {
         if (!closed.compareAndSet(false, true)) return
         runCatching { command.outputStream.close() }
@@ -48,10 +58,29 @@ class SshHcTransport private constructor(
     }
 
     companion object {
-        private const val CONNECT_TIMEOUT_MS = 12_000
-        private const val SOCKET_TIMEOUT_MS = 0 // Long-lived streaming exec channel; keepalive probes liveness
-        private const val KEEPALIVE_SEC = 15
+        private const val CONNECT_TIMEOUT_MS = 10_000
+        private const val HANDSHAKE_TIMEOUT_MS = 12_000
+        private const val STREAMING_TIMEOUT_MS = 0 // Long-lived streaming exec channel; keepalive + RPC probe guard liveness
+        private const val KEEPALIVE_SEC = 12
+        private const val KEEPALIVE_MAX_MISSED = 2
         private const val MAX_STDERR_BYTES = 8_192
+
+        private val lowLatencySocketFactory = object : SocketFactory() {
+            private val delegate = getDefault()
+
+            private fun configure(s: Socket): Socket = s.apply {
+                runCatching { tcpNoDelay = true }
+                runCatching { keepAlive = true }
+            }
+
+            override fun createSocket(): Socket = configure(delegate.createSocket())
+            override fun createSocket(host: String, port: Int): Socket = configure(delegate.createSocket(host, port))
+            override fun createSocket(host: String, port: Int, localHost: InetAddress, localPort: Int): Socket =
+                configure(delegate.createSocket(host, port, localHost, localPort))
+            override fun createSocket(host: InetAddress, port: Int): Socket = configure(delegate.createSocket(host, port))
+            override fun createSocket(address: InetAddress, port: Int, localAddress: InetAddress, localPort: Int): Socket =
+                configure(delegate.createSocket(address, port, localAddress, localPort))
+        }
 
         /** Builds a POSIX-safe non-interactive exec command that finds `hc` even when `~/.local/bin` isn't on PATH. */
         fun buildRemoteHcCommand(hcPath: String = "", sessionName: String = ""): String {
@@ -83,13 +112,22 @@ class SshHcTransport private constructor(
         fun open(
             config: IpHostConfig,
             devicePrivateKeyPem: String = "",
+            onHandleCreated: (Closeable) -> Unit = {},
         ): SshHcTransport {
             Ed25519KeyTools.ensureBouncyCastleProvider()
 
             val sshConfig = DefaultConfig()
             val ssh = SSHClient(sshConfig)
+            ssh.socketFactory = lowLatencySocketFactory
             ssh.connectTimeout = CONNECT_TIMEOUT_MS
-            ssh.timeout = SOCKET_TIMEOUT_MS
+            // Keep bounded timeout through KEX, auth, session start, exec & `hello` handshake
+            ssh.timeout = HANDSHAKE_TIMEOUT_MS
+            onHandleCreated(
+                Closeable {
+                    runCatching { ssh.disconnect() }
+                    runCatching { ssh.close() }
+                },
+            )
 
             val hostKeyFailure = AtomicReference<IOException?>(null)
             ssh.addHostKeyVerifier(object : HostKeyVerifier {
@@ -136,33 +174,48 @@ class SshHcTransport private constructor(
                 }
                 hostKeyFailure.get()?.let { throw it }
 
-                ssh.connection.keepAlive.keepAliveInterval = KEEPALIVE_SEC
+                val ka = ssh.connection.keepAlive
+                ka.keepAliveInterval = KEEPALIVE_SEC
+                if (ka is KeepAliveRunner) {
+                    ka.maxAliveCount = KEEPALIVE_MAX_MISSED
+                }
 
                 val user = config.username.trim()
                 if (user.isEmpty()) throw IOException("SSH username is required")
 
-                when (config.authMode) {
-                    SshAuthMode.PASSWORD -> {
-                        ssh.authPassword(user, config.password)
-                    }
-                    SshAuthMode.DEVICE_KEY -> {
-                        val pem = devicePrivateKeyPem.trim()
-                        if (pem.isEmpty()) throw IOException("Device Ed25519 key is not initialized")
-                        val kp = Ed25519KeyTools.tryLoadPkcs8Ed25519KeyProvider(pem)
-                            ?: ssh.loadKeys(pem, null, null)
-                        ssh.authPublickey(user, kp)
-                    }
-                    SshAuthMode.IMPORTED_KEY -> {
-                        val pem = config.privateKeyPem.trim()
-                        if (pem.isEmpty()) throw IOException("Private key PEM is empty")
-                        val kp = if (config.privateKeyPassphrase.isEmpty()) {
-                            Ed25519KeyTools.tryLoadPkcs8Ed25519KeyProvider(pem) ?: ssh.loadKeys(pem, null, null)
-                        } else {
-                            val finder = PasswordUtils.createOneOff(config.privateKeyPassphrase.toCharArray())
-                            ssh.loadKeys(pem, null, finder)
+                try {
+                    when (config.authMode) {
+                        SshAuthMode.PASSWORD -> {
+                            ssh.authPassword(user, config.password)
                         }
-                        ssh.authPublickey(user, kp)
+                        SshAuthMode.DEVICE_KEY -> {
+                            val pem = devicePrivateKeyPem.trim()
+                            if (pem.isEmpty()) throw SshAuthenticationException(config.endpointLabel, "设备 Ed25519 公钥未初始化")
+                            val kp = Ed25519KeyTools.tryLoadPkcs8Ed25519KeyProvider(pem)
+                                ?: ssh.loadKeys(pem, null, null)
+                            ssh.authPublickey(user, kp)
+                        }
+                        SshAuthMode.IMPORTED_KEY -> {
+                            val pem = config.privateKeyPem.trim()
+                            if (pem.isEmpty()) throw SshAuthenticationException(config.endpointLabel, "导入的私钥内容为空")
+                            val kp = if (config.privateKeyPassphrase.isEmpty()) {
+                                Ed25519KeyTools.tryLoadPkcs8Ed25519KeyProvider(pem) ?: ssh.loadKeys(pem, null, null)
+                            } else {
+                                val finder = PasswordUtils.createOneOff(config.privateKeyPassphrase.toCharArray())
+                                ssh.loadKeys(pem, null, finder)
+                            }
+                            ssh.authPublickey(user, kp)
+                        }
                     }
+                } catch (e: SshAuthenticationException) {
+                    throw e
+                } catch (e: UserAuthException) {
+                    val hint = when (config.authMode) {
+                        SshAuthMode.PASSWORD -> "SSH 密码认证被拒绝，请核对用户名与密码"
+                        SshAuthMode.DEVICE_KEY -> "设备公钥未被远端授权，请确认已写入 ~/.ssh/authorized_keys"
+                        SshAuthMode.IMPORTED_KEY -> "导入私钥认证被拒绝，请检查私钥或口令"
+                    }
+                    throw SshAuthenticationException(config.endpointLabel, hint, e)
                 }
 
                 val session = ssh.startSession()

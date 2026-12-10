@@ -15,4 +15,7 @@ interface ByteTransport : Closeable {
 
     /** Bounded diagnostic stderr captured so far (e.g. remote shell error or missing hc). */
     fun stderrPreview(): String = ""
+
+    /** Switches transport from bounded handshake timeout to long-lived streaming mode after `hello`. */
+    fun enterStreamingMode() {}
 }

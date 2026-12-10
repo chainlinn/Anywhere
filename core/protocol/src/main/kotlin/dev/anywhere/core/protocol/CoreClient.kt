@@ -31,6 +31,8 @@ import java.io.IOException
 import java.nio.charset.StandardCharsets
 import java.util.Base64
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
@@ -596,17 +598,49 @@ class CoreClient private constructor(
         )
         private val REQUIRED_FEATURES = setOf("framed", "attach", "events", "status")
 
+        private val handshakeWatchdog = Executors.newSingleThreadScheduledExecutor { r ->
+            Thread(r, "anywhere-hello-watchdog").apply { isDaemon = true }
+        }
+
         /**
-         * Performs the Generation-1 framed `hello` handshake and starts reader/writer loops.
+         * Performs the Generation-1 framed `hello` handshake with a strict watchdog timeout
+         * so stalled remote `hc` / dead TCP half-open channels NEVER hang indefinitely.
          */
         @Throws(IOException::class)
-        fun connect(transport: ByteTransport): CoreClient {
+        fun connect(transport: ByteTransport, handshakeTimeoutMs: Long = 12_000L): CoreClient {
             val reader = FrameReader(transport.input)
-            val helloReq = "{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"hello\",\"params\":{\"generation\":1,\"framed\":true}}\n"
-            transport.output.write(helloReq.toByteArray(StandardCharsets.UTF_8))
-            transport.output.flush()
+            val timedOut = AtomicBoolean(false)
+            val watchdogFuture = if (handshakeTimeoutMs > 0L) {
+                handshakeWatchdog.schedule(
+                    {
+                        timedOut.set(true)
+                        runCatching { transport.close() }
+                    },
+                    handshakeTimeoutMs,
+                    TimeUnit.MILLISECONDS,
+                )
+            } else {
+                null
+            }
 
-            val replyLine = reader.readHelloLine()
+            val replyLine = try {
+                val helloReq = "{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"hello\",\"params\":{\"generation\":1,\"framed\":true}}\n"
+                transport.output.write(helloReq.toByteArray(StandardCharsets.UTF_8))
+                transport.output.flush()
+                reader.readHelloLine()
+            } catch (e: IOException) {
+                if (timedOut.get()) {
+                    throw IOException("等待远端 hc 握手超时（${handshakeTimeoutMs / 1000}s）", e)
+                }
+                val stderr = transport.stderrPreview().trim()
+                if (stderr.isNotEmpty()) {
+                    throw IOException("${e.message ?: "hello failed"} ($stderr)", e)
+                }
+                throw e
+            } finally {
+                watchdogFuture?.cancel(false)
+            }
+
             val json = Json { ignoreUnknownKeys = true }
             val envelope = json.parseToJsonElement(replyLine).jsonObject
             val err = envelope["error"] as? JsonObject
@@ -632,6 +666,7 @@ class CoreClient private constructor(
                 throw IOException("herdr-core missing required features: ${missingFeatures.joinToString()}")
             }
 
+            transport.enterStreamingMode()
             return CoreClient(transport, hello, reader).also { it.startLoops() }
         }
     }

@@ -1,6 +1,9 @@
 package dev.anywhere.app.data
 
 import android.content.Context
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
 import dev.anywhere.app.BuildConfig
 import dev.anywhere.app.service.KeepAliveService
 import dev.anywhere.core.protocol.CoreClient
@@ -84,10 +87,22 @@ class AnywhereRepository(private val appContext: Context) {
     val terminalFrameTick: StateFlow<Long> = _terminalFrameTick.asStateFlow()
 
     private var activeAttachJob: Job? = null
+    private val activeAttachEpoch = AtomicLong(0L)
     @Volatile
     private var activeAttachClient: CoreClient? = null
     @Volatile
     private var activeAttachChannel: Int? = null
+    @Volatile
+    private var activeAttachDesiredCols: Int = 60
+    @Volatile
+    private var activeAttachDesiredRows: Int = 28
+
+    @Volatile
+    private var systemNetworkAvailable: Boolean = true
+    @Volatile
+    private var lastNetworkHandle: Long = -1L
+    @Volatile
+    private var lastTransportMask: Int = -1
 
     private var updateCheckJob: Job? = null
     private var updateDownloadJob: Job? = null
@@ -111,6 +126,7 @@ class AnywhereRepository(private val appContext: Context) {
                 skippedUpdateVersion = prefs.skippedUpdateVersion,
             )
         }
+        registerNetworkMonitor()
         for (host in savedHosts) {
             mountSession(host)
         }
@@ -169,6 +185,120 @@ class AnywhereRepository(private val appContext: Context) {
         sessions[hostId]?.start()
     }
 
+    /** Called from [dev.anywhere.app.MainActivity.onResume] when user unlocks or returns to the app. */
+    fun onAppForegroundResumed() {
+        val hasNet = querySystemNetworkOnline()
+        systemNetworkAvailable = hasNet
+        for (session in sessions.values) {
+            session.nudgeFromSystem(
+                isNetworkAvailable = hasNet,
+                probeLiveSocket = true,
+                resetBackoff = true,
+                forceProbe = false,
+            )
+        }
+        if (hasNet) {
+            ensureActiveTerminalAttached()
+        }
+    }
+
+    private fun registerNetworkMonitor() {
+        runCatching {
+            val cm = appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
+            val activeNet = cm.activeNetwork
+            systemNetworkAvailable = activeNet != null
+            if (activeNet != null) {
+                lastNetworkHandle = activeNet.networkHandle
+                cm.getNetworkCapabilities(activeNet)?.let { lastTransportMask = transportMask(it) }
+            }
+            cm.registerDefaultNetworkCallback(
+                object : ConnectivityManager.NetworkCallback() {
+                    override fun onAvailable(network: Network) {
+                        val handle = network.networkHandle
+                        val switched = lastNetworkHandle != -1L && lastNetworkHandle != handle
+                        lastNetworkHandle = handle
+                        cm.getNetworkCapabilities(network)?.let { lastTransportMask = transportMask(it) }
+                        systemNetworkAvailable = true
+                        for (session in sessions.values) {
+                            session.nudgeFromSystem(
+                                isNetworkAvailable = true,
+                                probeLiveSocket = true,
+                                resetBackoff = true,
+                                forceProbe = switched,
+                            )
+                        }
+                        ensureActiveTerminalAttached()
+                    }
+
+                    override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
+                        val mask = transportMask(networkCapabilities)
+                        val prevMask = lastTransportMask
+                        lastTransportMask = mask
+                        lastNetworkHandle = network.networkHandle
+                        systemNetworkAvailable = true
+                        // Detect VPN / Tailscale / Wi-Fi<->Cellular transport shifts on the same default network
+                        if (prevMask != -1 && prevMask != mask) {
+                            for (session in sessions.values) {
+                                session.nudgeFromSystem(
+                                    isNetworkAvailable = true,
+                                    probeLiveSocket = true,
+                                    resetBackoff = true,
+                                    forceProbe = true,
+                                )
+                            }
+                            ensureActiveTerminalAttached()
+                        }
+                    }
+
+                    override fun onLost(network: Network) {
+                        // On Android, Wi-Fi -> 5G often fires onAvailable(5G) BEFORE onLost(Wi-Fi).
+                        // Only mark offline if no OTHER active default network currently exists.
+                        val currentActive = cm.activeNetwork
+                        val stillOnline = currentActive != null && currentActive != network
+                        systemNetworkAvailable = stillOnline
+                        if (!stillOnline) {
+                            lastNetworkHandle = -1L
+                            lastTransportMask = -1
+                            for (session in sessions.values) {
+                                session.nudgeFromSystem(
+                                    isNetworkAvailable = false,
+                                    probeLiveSocket = false,
+                                    resetBackoff = false,
+                                )
+                            }
+                        } else {
+                            // Network fell back to another active interface -> probe sockets immediately
+                            lastNetworkHandle = currentActive.networkHandle
+                            cm.getNetworkCapabilities(currentActive)?.let { lastTransportMask = transportMask(it) }
+                            for (session in sessions.values) {
+                                session.nudgeFromSystem(
+                                    isNetworkAvailable = true,
+                                    probeLiveSocket = true,
+                                    resetBackoff = true,
+                                    forceProbe = true,
+                                )
+                            }
+                        }
+                    }
+                },
+            )
+        }
+    }
+
+    private fun querySystemNetworkOnline(): Boolean = runCatching {
+        val cm = appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+        cm?.activeNetwork != null
+    }.getOrDefault(true)
+
+    private fun transportMask(caps: NetworkCapabilities): Int {
+        var m = 0
+        if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) m = m or 1
+        if (caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)) m = m or 2
+        if (caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)) m = m or 4
+        if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) m = m or 8
+        return m
+    }
+
     fun trustAndReconnectHostKey(hostId: String, sha256Fingerprint: String) {
         val hosts = cachedHosts.toMutableList()
         val idx = hosts.indexOfFirst { it.id == hostId }
@@ -197,8 +327,16 @@ class AnywhereRepository(private val appContext: Context) {
             onMachinesReady = { hostId, hostLabel, coreName, client, machines ->
                 scanModelsForHost(hostId, hostLabel, coreName, client, machines)
             },
+            onClientConnected = { hostId, _ ->
+                handleHostConnected(hostId)
+            },
         )
         sessions[config.id] = session
+        session.nudgeFromSystem(
+            isNetworkAvailable = systemNetworkAvailable,
+            probeLiveSocket = false,
+            resetBackoff = false,
+        )
         sessionCollectorJobs[config.id] = scope.launch {
             session.snapshot.collect {
                 rebuildSnapshot()
@@ -787,8 +925,10 @@ class AnywhereRepository(private val appContext: Context) {
             }
 
             val updatedActive = cur.activeTerminal?.let { act ->
+                val hostSnap = allHosts.find { it.config.id == act.hostId }
+                val hostHardPaused = sessions[act.hostId]?.isHardPaused() == true
                 val live = liveByKey[act.globalKey]
-                if (live != null) {
+                var nextAct = if (live != null) {
                     // In Desktop Wide mode, mirror desktop resizes cleanly into the local VT grid
                     if (!act.fitPhoneMode && live.record.cols > 1 && live.record.rows > 1) {
                         val (curC, curR, _) = act.emulator.metrics()
@@ -805,6 +945,13 @@ class AnywhereRepository(private val appContext: Context) {
                 } else {
                     act
                 }
+                if (hostHardPaused && !nextAct.isConnected && nextAct.isConnecting) {
+                    nextAct = nextAct.copy(
+                        isConnecting = false,
+                        errorMessage = hostSnap?.lastError?.takeIf { it.isNotBlank() } ?: "节点认证或配置异常，请检查后重连",
+                    )
+                }
+                nextAct
             }
             cur.copy(
                 hosts = allHosts,
@@ -817,7 +964,14 @@ class AnywhereRepository(private val appContext: Context) {
 
         val snap = _state.value
         val liveOnline = allHosts.count { it.phase == HostConnectionPhase.CONNECTED }
-        KeepAliveService.sync(appContext, liveOnline, snap.unifiedPendingCount)
+        val activeReconnecting = allHosts.count { host ->
+            host.config.enabled &&
+                sessions[host.config.id]?.isHardPaused() != true &&
+                (host.phase == HostConnectionPhase.CONNECTING ||
+                    host.phase == HostConnectionPhase.RECONNECTING ||
+                    host.phase == HostConnectionPhase.ERROR)
+        }
+        KeepAliveService.sync(appContext, liveOnline, activeReconnecting, snap.unifiedPendingCount)
     }
 
     private fun buildSpaceLookup(host: HostRuntimeSnapshot): Map<String, Triple<String, String, String>> {
@@ -1229,6 +1383,8 @@ class AnywhereRepository(private val appContext: Context) {
         val fitMode = _state.value.fitPhoneOnOpen
         val initCols = if (fitMode) cols.coerceIn(30, 200) else term.record.cols.coerceIn(40, 240)
         val initRows = if (fitMode) rows.coerceIn(12, 90) else term.record.rows.coerceIn(16, 120)
+        activeAttachDesiredCols = initCols
+        activeAttachDesiredRows = initRows
         val emulator = VtEmulator(initialCols = initCols, initialRows = initRows)
 
         _state.update {
@@ -1251,22 +1407,98 @@ class AnywhereRepository(private val appContext: Context) {
 
         // Per Minimum Mental Model ("跳转不代表已处理"): peeking at a terminal records Recent
         // but does NOT prematurely clear `herdr.seen` until user replies or checks off.
-        launchAttachStream(term, emulator, fitMode, initCols, initRows)
+        launchAttachStream(
+            globalKey = globalKey,
+            hostId = term.hostId,
+            address = term.record.address,
+            emulator = emulator,
+            fitMode = fitMode,
+            reqCols = initCols,
+            reqRows = initRows,
+        )
+    }
+
+    private fun handleHostConnected(hostId: String) {
+        val act = _state.value.activeTerminal ?: return
+        if (act.hostId != hostId) return
+        ensureActiveTerminalAttached()
+    }
+
+    private fun ensureActiveTerminalAttached() {
+        val act = _state.value.activeTerminal ?: return
+        val session = sessions[act.hostId] ?: return
+        val liveClient = session.currentClient() ?: return
+        val alreadyHealthy = act.isConnected &&
+            activeAttachClient === liveClient &&
+            !liveClient.isClosed &&
+            activeAttachChannel != null &&
+            activeAttachJob?.isActive == true
+        if (alreadyHealthy) return
+
+        val (curCols, curRows, _) = act.emulator.metrics()
+        val targetCols = if (act.fitPhoneMode) activeAttachDesiredCols.coerceIn(30, 200) else curCols
+        val targetRows = if (act.fitPhoneMode) activeAttachDesiredRows.coerceIn(12, 90) else curRows
+        _state.update { s ->
+            val cur = s.activeTerminal
+            if (cur?.globalKey == act.globalKey) {
+                s.copy(activeTerminal = cur.copy(isConnecting = true, errorMessage = "正在重新接入终端流…"))
+            } else {
+                s
+            }
+        }
+        launchAttachStream(
+            globalKey = act.globalKey,
+            hostId = act.hostId,
+            address = act.address,
+            emulator = act.emulator,
+            fitMode = act.fitPhoneMode,
+            reqCols = targetCols,
+            reqRows = targetRows,
+        )
     }
 
     private fun launchAttachStream(
-        term: UnifiedTerminal,
+        globalKey: String,
+        hostId: String,
+        address: String,
         emulator: VtEmulator,
         fitMode: Boolean,
         reqCols: Int,
         reqRows: Int,
     ) {
+        val myAttachEpoch = activeAttachEpoch.incrementAndGet()
         activeAttachJob?.cancel()
         activeAttachJob = scope.launch(Dispatchers.IO) {
-            val client = sessions[term.hostId]?.currentClient()
+            val session = sessions[hostId]
+            val client = session?.currentClient()
             if (client == null) {
-                _state.update { s ->
-                    s.copy(activeTerminal = s.activeTerminal?.copy(isConnecting = false, errorMessage = "当前节点未连接"))
+                val canAutoRecover = session != null && session.isEnabled() && !session.isHardPaused()
+                if (canAutoRecover) {
+                    session?.nudgeFromSystem(
+                        isNetworkAvailable = systemNetworkAvailable,
+                        probeLiveSocket = false,
+                        resetBackoff = true,
+                    )
+                }
+                if (activeAttachEpoch.get() == myAttachEpoch) {
+                    val waitMsg = when {
+                        canAutoRecover -> "节点重连中，恢复后自动接入…"
+                        else -> session?.snapshot?.value?.lastError?.takeIf { it.isNotBlank() } ?: "当前节点未连接"
+                    }
+                    _state.update { s ->
+                        val cur = s.activeTerminal
+                        if (cur?.globalKey == globalKey) {
+                            s.copy(
+                                activeTerminal = cur.copy(
+                                    isConnected = false,
+                                    isConnecting = canAutoRecover,
+                                    errorMessage = waitMsg,
+                                ),
+                            )
+                        } else {
+                            s
+                        }
+                    }
                 }
                 return@launch
             }
@@ -1277,9 +1509,8 @@ class AnywhereRepository(private val appContext: Context) {
                     bg = if (dark) "#111317" else "#fbf8f2",
                     cursor = if (dark) "#d8dfec" else "#2f8fa6",
                 )
-                emulator.resetForAttach()
                 val attached = client.attachTerminal(
-                    address = term.record.address,
+                    address = address,
                     cols = if (fitMode) reqCols else 0,
                     rows = if (fitMode) reqRows else 0,
                     observe = false,
@@ -1287,6 +1518,10 @@ class AnywhereRepository(private val appContext: Context) {
                     history = ATTACH_HISTORY_LINES,
                     display = if (fitMode) facts else null,
                 )
+                if (activeAttachEpoch.get() != myAttachEpoch) {
+                    if (!client.isClosed) client.detachStream(attached.channel)
+                    return@launch
+                }
                 activeAttachClient = client
                 activeAttachChannel = attached.channel
                 // Boost initial stream flow-control window so full multi-thousand-line history streams in one burst
@@ -1295,14 +1530,26 @@ class AnywhereRepository(private val appContext: Context) {
                     _terminalFrameTick.value = emulator.resize(attached.terminal.cols, attached.terminal.rows)
                 }
                 _state.update { s ->
-                    s.copy(activeTerminal = s.activeTerminal?.copy(isConnected = true, isConnecting = false, errorMessage = null))
+                    val cur = s.activeTerminal
+                    if (cur?.globalKey == globalKey) {
+                        s.copy(activeTerminal = cur.copy(isConnected = true, isConnecting = false, errorMessage = null))
+                    } else {
+                        s
+                    }
                 }
                 if (fitMode) client.sendFocus(attached.channel, true)
 
+                // Zero-blackout attach: keep previous screen visible until the first fresh replay chunk arrives!
+                var clearedForReplay = false
                 var uncredited = 0
                 for (ev in attached.stream) {
+                    if (activeAttachEpoch.get() != myAttachEpoch) break
                     when (ev) {
                         is StreamEvent.Data -> {
+                            if (!clearedForReplay) {
+                                emulator.resetForAttach()
+                                clearedForReplay = true
+                            }
                             val gen = emulator.feed(ev.bytes)
                             _terminalFrameTick.value = gen
                             uncredited += ev.bytes.size
@@ -1312,22 +1559,65 @@ class AnywhereRepository(private val appContext: Context) {
                             }
                         }
                         is StreamEvent.Closed -> {
+                            if (activeAttachChannel == attached.channel) activeAttachChannel = null
+                            if (activeAttachClient === client) activeAttachClient = null
                             _state.update { s ->
-                                s.copy(activeTerminal = s.activeTerminal?.copy(isConnected = false, errorMessage = "终端进程已结束"))
+                                val cur = s.activeTerminal
+                                if (cur?.globalKey == globalKey) {
+                                    s.copy(activeTerminal = cur.copy(isConnected = false, isConnecting = false, errorMessage = "终端进程已结束"))
+                                } else {
+                                    s
+                                }
                             }
                             break
                         }
                         StreamEvent.Lost -> {
+                            if (activeAttachChannel == attached.channel) activeAttachChannel = null
+                            if (activeAttachClient === client) activeAttachClient = null
+                            val hostAutoRecover = session.isEnabled() && !session.isHardPaused()
                             _state.update { s ->
-                                s.copy(activeTerminal = s.activeTerminal?.copy(isConnected = false, errorMessage = "SSH 连接断开，正在重连…"))
+                                val cur = s.activeTerminal
+                                if (cur?.globalKey == globalKey) {
+                                    s.copy(
+                                        activeTerminal = cur.copy(
+                                            isConnected = false,
+                                            isConnecting = hostAutoRecover,
+                                            errorMessage = if (hostAutoRecover) "连接已断开，正在自动重连…" else "连接已断开",
+                                        ),
+                                    )
+                                } else {
+                                    s
+                                }
+                            }
+                            // If HostSession already flipped to a brand-new client while we exited, reattach right away!
+                            val freshClient = session.currentClient()
+                            if (freshClient != null && freshClient !== client && activeAttachEpoch.get() == myAttachEpoch) {
+                                ensureActiveTerminalAttached()
                             }
                             break
                         }
                     }
                 }
+            } catch (e: CancellationException) {
+                throw e
             } catch (t: Throwable) {
-                _state.update { s ->
-                    s.copy(activeTerminal = s.activeTerminal?.copy(isConnecting = false, isConnected = false, errorMessage = t.message ?: "附加失败"))
+                if (activeAttachEpoch.get() == myAttachEpoch) {
+                    val hostDisconnected = session.currentClient() == null
+                    val willRecover = hostDisconnected && session.isEnabled() && !session.isHardPaused()
+                    _state.update { s ->
+                        val cur = s.activeTerminal
+                        if (cur?.globalKey == globalKey) {
+                            s.copy(
+                                activeTerminal = cur.copy(
+                                    isConnecting = willRecover,
+                                    isConnected = false,
+                                    errorMessage = if (willRecover) "连接中断，等待节点恢复后自动接入…" else (t.message ?: "附加失败"),
+                                ),
+                            )
+                        } else {
+                            s
+                        }
+                    }
                 }
             }
         }
@@ -1338,6 +1628,8 @@ class AnywhereRepository(private val appContext: Context) {
         if (!act.fitPhoneMode) return
         val c = cols.coerceIn(28, 220)
         val r = rows.coerceIn(10, 120)
+        activeAttachDesiredCols = c
+        activeAttachDesiredRows = r
         val (curC, curR, _) = act.emulator.metrics()
         if (curC == c && curR == r) return
         val gen = act.emulator.resize(c, r)
@@ -1367,6 +1659,8 @@ class AnywhereRepository(private val appContext: Context) {
         if (fitPhone) {
             val c = phoneCols.coerceIn(30, 200)
             val r = phoneRows.coerceIn(12, 90)
+            activeAttachDesiredCols = c
+            activeAttachDesiredRows = r
             _terminalFrameTick.value = act.emulator.resize(c, r)
             val ch = activeAttachChannel
             val client = activeAttachClient
@@ -1377,9 +1671,9 @@ class AnywhereRepository(private val appContext: Context) {
             flashToast("适配屏幕 · ${c}×${r}")
         } else {
             // Release size ownership cleanly back to desktop, then reattach non-intrusively!
-            val term = _state.value.terminals.find { it.globalKey == act.globalKey } ?: return
             val oldCh = activeAttachChannel
             val oldClient = activeAttachClient
+            activeAttachEpoch.incrementAndGet()
             activeAttachJob?.cancel()
             activeAttachChannel = null
             activeAttachClient = null
@@ -1388,14 +1682,21 @@ class AnywhereRepository(private val appContext: Context) {
                 oldClient.detachStream(oldCh)
             }
             _state.update { s ->
-                s.copy(activeTerminal = s.activeTerminal?.copy(isConnecting = true))
+                s.copy(activeTerminal = s.activeTerminal?.copy(isConnecting = true, errorMessage = null))
             }
             scope.launch(Dispatchers.IO) {
                 delay(80L)
-                if (_state.value.activeTerminal?.globalKey == act.globalKey &&
-                    _state.value.activeTerminal?.fitPhoneMode == false
-                ) {
-                    launchAttachStream(term, act.emulator, fitMode = false, reqCols = 0, reqRows = 0)
+                val cur = _state.value.activeTerminal
+                if (cur?.globalKey == act.globalKey && !cur.fitPhoneMode) {
+                    launchAttachStream(
+                        globalKey = cur.globalKey,
+                        hostId = cur.hostId,
+                        address = cur.address,
+                        emulator = cur.emulator,
+                        fitMode = false,
+                        reqCols = 0,
+                        reqRows = 0,
+                    )
                 }
             }
             flashToast("桌面宽屏 · 双指缩放 / 自由拖拽")
@@ -1492,6 +1793,7 @@ class AnywhereRepository(private val appContext: Context) {
     }
 
     fun detachActiveTerminal() {
+        activeAttachEpoch.incrementAndGet()
         activeAttachJob?.cancel()
         activeAttachJob = null
         val ch = activeAttachChannel

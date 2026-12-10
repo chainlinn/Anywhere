@@ -947,7 +947,11 @@ fun TerminalScreen(
                 ) {
                     if (terminal.isConnecting) {
                         CircularProgressIndicator(modifier = Modifier.size(12.dp), strokeWidth = 1.6.dp, color = c.accent)
-                        Text("正在同步二进制终端流…", color = c.foreground, fontSize = 11.5.sp)
+                        Text(
+                            text = terminal.errorMessage?.takeIf { it.isNotBlank() } ?: "正在同步二进制终端流…",
+                            color = c.foreground,
+                            fontSize = 11.5.sp,
+                        )
                     } else {
                         Text(terminal.errorMessage.orEmpty(), color = c.blocked, fontSize = 11.5.sp)
                     }
