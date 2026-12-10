@@ -106,6 +106,11 @@ class CoreClient private constructor(
 
     val isClosed: Boolean get() = closed.get()
 
+    /** Epoch millis of the most recent binary frame received on ANY channel (0 or stream). */
+    @Volatile
+    var lastInboundActivityMs: Long = System.currentTimeMillis()
+        private set
+
     suspend fun awaitLost() {
         lostSignal.await()
     }
@@ -126,6 +131,7 @@ class CoreClient private constructor(
             try {
                 while (!closed.get()) {
                     val frame = reader.readFrame() ?: break
+                    lastInboundActivityMs = System.currentTimeMillis()
                     dispatchFrame(frame)
                 }
             } catch (e: Throwable) {

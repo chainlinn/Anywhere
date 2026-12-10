@@ -203,12 +203,13 @@ class HostSession(
         parentScope.launch(Dispatchers.IO) {
             try {
                 if (epochCounter.get() != myEpoch || client.isClosed) return@launch
+                val probeStartMs = System.currentTimeMillis()
                 val rtt = client.probeMachineRttMs(null, timeoutMs = FAST_PROBE_TIMEOUT_MS)
                 if (epochCounter.get() != myEpoch || client.isClosed) return@launch
                 if (rtt != null) {
                     _snapshot.update { s -> s.copy(rttMs = rtt) }
-                } else {
-                    // Half-open zombie socket detected on network switch / foreground resume -> sever immediately!
+                } else if (client.lastInboundActivityMs <= probeStartMs) {
+                    // Half-open zombie socket (zero inbound frames during probe window) -> sever immediately!
                     runCatching { client.close() }
                 }
             } finally {
@@ -315,6 +316,7 @@ class HostSession(
                         delay(waitMs)
                         if (epochCounter.get() != myEpoch || client.isClosed) break
 
+                        val probeStartMs = System.currentTimeMillis()
                         val entryRtt = client.probeMachineRttMs(null, timeoutMs = heartbeatProbeTimeoutMs)
                         if (epochCounter.get() != myEpoch || client.isClosed) break
 
@@ -325,6 +327,10 @@ class HostSession(
                             if (tick % 2 == 0) {
                                 probeFederatedRtts(client, myEpoch)
                             }
+                        } else if (client.lastInboundActivityMs > probeStartMs) {
+                            // Wire is actively delivering frames (e.g. terminal attach stream on a weak link):
+                            // RPC reply is merely head-of-line queued behind live traffic — do NOT false-kill!
+                            consecutiveFailures = 0
                         } else {
                             consecutiveFailures++
                             if (consecutiveFailures >= MAX_CONSECUTIVE_PROBE_FAILURES) {

@@ -145,6 +145,7 @@ object TerminalCopyExtractor {
 @Composable
 fun TerminalSmartCopyOverlay(
     snapshot: VtLogicalTextSnapshot,
+    precomputedDoc: EditorialDocument? = null,
     vtPalette: TerminalPalette = TerminalPalette.Obsidian,
     onDismiss: () -> Unit,
     onShowToast: (String) -> Unit,
@@ -157,7 +158,9 @@ fun TerminalSmartCopyOverlay(
 
     BackHandler(onBack = onDismiss)
 
-    val doc = remember(snapshot) { TerminalEditorialFormatter.format(snapshot) }
+    val doc = remember(snapshot, precomputedDoc) {
+        precomputedDoc ?: TerminalEditorialFormatter.format(snapshot)
+    }
     val primaryLink = doc.detectedLinks.firstOrNull()
     val focusedBlock = doc.blocks.getOrNull(doc.focusedBlockIndex)
     val isCodeFocus = focusedBlock is EditorialBlock.CodeBlock
@@ -167,37 +170,6 @@ fun TerminalSmartCopyOverlay(
     val focusTint = c.accent.copy(alpha = if (c.isDark) 0.10f else 0.08f)
     val rawFocusBg = c.accent.copy(alpha = if (c.isDark) 0.16f else 0.12f)
     val linkBlue = if (c.isDark) Color(0xFF8AB4F8) else Color(0xFF1A6FB5)
-
-    // Pre-build Raw ANSI-colored AnnotatedString once per snapshot/theme
-    val (rawAnnotated, rawFocusCharOffset) = remember(snapshot, vtPalette, c, rawFocusBg, linkBlue) {
-        var focusOffset = -1
-        val built = buildAnnotatedString {
-            if (snapshot.lines.isEmpty()) {
-                append("(当前屏幕无文本)")
-            } else {
-                snapshot.lines.forEachIndexed { idx, line ->
-                    val start = length
-                    append(line.text)
-                    if (idx == snapshot.focusedLineIndex && line.text.isNotEmpty()) {
-                        focusOffset = start
-                        addStyle(SpanStyle(background = rawFocusBg), start, start + line.text.length)
-                    }
-                    applyVtRuns(
-                        builder = this,
-                        baseOffset = start,
-                        text = line.text,
-                        runs = line.runs,
-                        vtPalette = vtPalette,
-                        palette = c,
-                        linkColor = linkBlue,
-                        inlineCodeMono = false,
-                    )
-                    if (idx < snapshot.lines.lastIndex) append('\n')
-                }
-            }
-        }
-        built to focusOffset
-    }
 
     var viewportHeightPx by remember { mutableIntStateOf(0) }
     var focusedBlockTopPx by remember(snapshot) { mutableStateOf<Float?>(null) }
@@ -225,9 +197,12 @@ fun TerminalSmartCopyOverlay(
 
     fun copyAndClose(label: String, text: String, toast: String) {
         if (text.isEmpty()) return
-        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-        cm?.setPrimaryClip(ClipData.newPlainText(label, text))
-        onShowToast(toast)
+        val safeText = if (text.length > MAX_CLIPBOARD_CHARS) text.take(MAX_CLIPBOARD_CHARS) else text
+        val ok = runCatching {
+            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+            cm?.setPrimaryClip(ClipData.newPlainText(label, safeText))
+        }.isSuccess
+        onShowToast(if (ok) toast else "文本过长，无法写入剪贴板")
         onDismiss()
     }
 
@@ -313,6 +288,16 @@ fun TerminalSmartCopyOverlay(
                                 .padding(start = 18.dp, end = 18.dp, top = 14.dp, bottom = 108.dp),
                             verticalArrangement = Arrangement.spacedBy(11.dp),
                         ) {
+                            if (snapshot.wasTruncated) {
+                                DisableSelection {
+                                    Text(
+                                        text = "内容较长 · 已聚焦长按位置附近区域",
+                                        color = c.dim,
+                                        fontSize = 11.sp,
+                                        modifier = Modifier.padding(bottom = 2.dp),
+                                    )
+                                }
+                            }
                             if (doc.blocks.isEmpty()) {
                                 Text(
                                     text = "(当前屏幕无文本)",
@@ -388,28 +373,17 @@ fun TerminalSmartCopyOverlay(
                         }
                     }
                 } else {
-                    SelectionContainer(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .verticalScroll(rawScroll),
-                    ) {
-                        Text(
-                            text = rawAnnotated,
-                            color = c.foreground,
-                            fontSize = 13.5.sp,
-                            lineHeight = 21.sp,
-                            fontFamily = FontFamily.Monospace,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(start = 16.dp, end = 16.dp, top = 14.dp, bottom = 108.dp),
-                            onTextLayout = { layout ->
-                                if (rawFocusTopPx == null && rawFocusCharOffset in 0..rawAnnotated.length) {
-                                    val lineIdx = layout.getLineForOffset(rawFocusCharOffset)
-                                    rawFocusTopPx = layout.getLineTop(lineIdx)
-                                }
-                            },
-                        )
-                    }
+                    RawTerminalSelectionContent(
+                        snapshot = snapshot,
+                        vtPalette = vtPalette,
+                        palette = c,
+                        rawFocusBg = rawFocusBg,
+                        linkColor = linkBlue,
+                        scrollState = rawScroll,
+                        onFocusTopResolved = { y ->
+                            if (rawFocusTopPx == null) rawFocusTopPx = y
+                        },
+                    )
                 }
             }
         }
@@ -951,6 +925,108 @@ private fun applyVtRuns(
                 baseOffset + s,
                 baseOffset + e,
             )
+        }
+    }
+}
+
+private const val MAX_CLIPBOARD_CHARS = 180_000
+private const val RAW_CHUNK_LINE_COUNT = 40
+
+private data class RawTextChunk(
+    val annotated: AnnotatedString,
+    val containsFocus: Boolean,
+)
+
+@Composable
+private fun RawTerminalSelectionContent(
+    snapshot: VtLogicalTextSnapshot,
+    vtPalette: TerminalPalette,
+    palette: AnywherePalette,
+    rawFocusBg: Color,
+    linkColor: Color,
+    scrollState: androidx.compose.foundation.ScrollState,
+    onFocusTopResolved: (Float) -> Unit,
+) {
+    // Built lazily ONLY when the user toggles to "原文", and split into compact 40-line Text
+    // siblings inside one SelectionContainer so cross-chunk OS selection works seamlessly
+    // without ever building one giant StaticLayout.
+    val chunks = remember(snapshot, vtPalette, palette, rawFocusBg, linkColor) {
+        if (snapshot.lines.isEmpty()) {
+            listOf(RawTextChunk(AnnotatedString("(当前屏幕无文本)"), containsFocus = false))
+        } else {
+            val out = ArrayList<RawTextChunk>((snapshot.lines.size / RAW_CHUNK_LINE_COUNT) + 1)
+            var startIdx = 0
+            while (startIdx < snapshot.lines.size) {
+                val endIdx = (startIdx + RAW_CHUNK_LINE_COUNT).coerceAtMost(snapshot.lines.size)
+                var hasFocus = false
+                val built = buildAnnotatedString {
+                    for (idx in startIdx until endIdx) {
+                        val line = snapshot.lines[idx]
+                        val offset = length
+                        append(line.text)
+                        if (idx == snapshot.focusedLineIndex && line.text.isNotEmpty()) {
+                            hasFocus = true
+                            addStyle(SpanStyle(background = rawFocusBg), offset, offset + line.text.length)
+                        }
+                        applyVtRuns(
+                            builder = this,
+                            baseOffset = offset,
+                            text = line.text,
+                            runs = line.runs,
+                            vtPalette = vtPalette,
+                            palette = palette,
+                            linkColor = linkColor,
+                            inlineCodeMono = false,
+                        )
+                        if (idx < endIdx - 1) append('\n')
+                    }
+                }
+                out.add(RawTextChunk(annotated = built, containsFocus = hasFocus))
+                startIdx = endIdx
+            }
+            out
+        }
+    }
+
+    SelectionContainer(
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(scrollState),
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(start = 16.dp, end = 16.dp, top = 14.dp, bottom = 108.dp),
+        ) {
+            if (snapshot.wasTruncated) {
+                DisableSelection {
+                    Text(
+                        text = "内容较长 · 已聚焦长按位置附近区域",
+                        color = palette.dim,
+                        fontSize = 11.sp,
+                        modifier = Modifier.padding(bottom = 8.dp),
+                    )
+                }
+            }
+            chunks.forEach { chunk ->
+                val mod = if (chunk.containsFocus) {
+                    Modifier
+                        .fillMaxWidth()
+                        .onGloballyPositioned { coords ->
+                            onFocusTopResolved(coords.positionInParent().y)
+                        }
+                } else {
+                    Modifier.fillMaxWidth()
+                }
+                Text(
+                    text = chunk.annotated,
+                    color = palette.foreground,
+                    fontSize = 13.5.sp,
+                    lineHeight = 21.sp,
+                    fontFamily = FontFamily.Monospace,
+                    modifier = mod,
+                )
+            }
         }
     }
 }

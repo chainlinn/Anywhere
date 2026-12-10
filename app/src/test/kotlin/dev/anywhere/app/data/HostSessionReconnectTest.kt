@@ -204,6 +204,42 @@ class HostSessionReconnectTest {
         }
     }
 
+    @Test
+    fun activeInboundStreamTrafficPreventsHeartbeatFalseZombieReap() = runBlocking {
+        val attempts = AtomicInteger(0)
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val transports = mutableListOf<FakeHcTransport>()
+        try {
+            val session = HostSession(
+                initialConfig = sampleConfig(),
+                devicePrivateKeyPem = { "" },
+                parentScope = scope,
+                onStatusTransition = { _, _, _, _ -> },
+                transportFactory = { _, _, _ ->
+                    attempts.incrementAndGet()
+                    // Drops server.status (simulating HOL queue delay behind weak-network attach burst),
+                    // while continuously streaming inbound frames on channel 1!
+                    FakeHcTransport(dropServerStatus = true, emitPeriodicStreamFrames = true)
+                        .also { transports.add(it) }
+                },
+                initialBackoffMs = 50L,
+                maxBackoffMs = 100L,
+                heartbeatIntervalMs = 60L,
+                heartbeatProbeTimeoutMs = 100L,
+            )
+            session.start()
+            waitUntil(3_000L) { session.snapshot.value.phase == HostConnectionPhase.CONNECTED }
+            // Wait well past 4 missed heartbeat intervals — must NOT false-reap because wire is active!
+            delay(520L)
+            assertEquals("Active streaming wire must not trigger false zombie reconnect", 1, attempts.get())
+            assertEquals(HostConnectionPhase.CONNECTED, session.snapshot.value.phase)
+            session.stop()
+        } finally {
+            transports.forEach { runCatching { it.close() } }
+            scope.cancel()
+        }
+    }
+
     private suspend fun waitUntil(timeoutMs: Long, predicate: () -> Boolean) {
         val deadline = System.currentTimeMillis() + timeoutMs
         while (System.currentTimeMillis() < deadline) {
@@ -214,8 +250,12 @@ class HostSessionReconnectTest {
     }
 
     /** Minimal in-memory `herdr-core` Gen-1 framed server harness for deterministic reconnect testing. */
-    private class FakeHcTransport(private val dropServerStatus: Boolean) : ByteTransport {
+    private class FakeHcTransport(
+        private val dropServerStatus: Boolean,
+        private val emitPeriodicStreamFrames: Boolean = false,
+    ) : ByteTransport {
         private val closed = AtomicBoolean(false)
+        private val writeLock = Any()
         private val c2sIn = PipedInputStream(65_536)
         private val c2sOut = PipedOutputStream(c2sIn)
         private val s2cIn = PipedInputStream(65_536)
@@ -233,8 +273,10 @@ class HostSessionReconnectTest {
                     // 1. Plain hello line
                     reader.readHelloLine()
                     val helloReply = """{"jsonrpc":"2.0","id":0,"result":{"generation":1,"framed":true,"name":"fake-core","version":"0.1.23","methods":["hello","events.subscribe","terminal.list","terminal.get","terminal.attach","doc.get","machine.list","server.status"],"features":["framed","attach","events","status"]}}""" + "\n"
-                    s2cOut.write(helloReply.toByteArray(StandardCharsets.UTF_8))
-                    s2cOut.flush()
+                    synchronized(writeLock) {
+                        s2cOut.write(helloReply.toByteArray(StandardCharsets.UTF_8))
+                        s2cOut.flush()
+                    }
 
                     // 2. Framed JSON-RPC loop
                     while (!closed.get()) {
@@ -244,7 +286,7 @@ class HostSessionReconnectTest {
                         val id = req["id"]?.jsonPrimitive?.longOrNull ?: continue
                         val method = req["method"]?.jsonPrimitive?.content ?: continue
                         if (method == "server.status" && dropServerStatus) {
-                            // Silently drop to simulate half-open zombie TCP socket
+                            // Silently drop to simulate half-open zombie TCP socket OR HOL congestion
                             continue
                         }
                         val resultJson = when (method) {
@@ -255,8 +297,25 @@ class HostSessionReconnectTest {
                             else -> """{}"""
                         }
                         val resp = """{"jsonrpc":"2.0","id":$id,"result":$resultJson}"""
-                        s2cOut.write(FrameEncoder.encodeData(0, resp.toByteArray(StandardCharsets.UTF_8)))
-                        s2cOut.flush()
+                        synchronized(writeLock) {
+                            s2cOut.write(FrameEncoder.encodeData(0, resp.toByteArray(StandardCharsets.UTF_8)))
+                            s2cOut.flush()
+                        }
+                        if (method == "events.subscribe" && emitPeriodicStreamFrames) {
+                            thread(isDaemon = true, name = "fake-hc-stream") {
+                                runCatching {
+                                    var seq = 2L
+                                    while (!closed.get()) {
+                                        Thread.sleep(30L)
+                                        val ev = """{"event":"heartbeat","seq":${seq++}}""" + "\n"
+                                        synchronized(writeLock) {
+                                            s2cOut.write(FrameEncoder.encodeData(1, ev.toByteArray(StandardCharsets.UTF_8)))
+                                            s2cOut.flush()
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }

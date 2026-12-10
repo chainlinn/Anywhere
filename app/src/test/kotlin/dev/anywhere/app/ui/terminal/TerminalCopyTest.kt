@@ -112,4 +112,31 @@ class TerminalCopyTest {
         assertEquals(code.text, doc.focusedParagraphText)
         assertTrue(TerminalPalette.Obsidian.resolveColor(TerminalPalette.COLOR_DEFAULT, true) != 0)
     }
+
+    @Test
+    fun editorialFormatterSplitsOversizedCodeBlocksIntoSafeChunks() {
+        val vt = VtEmulator(initialCols = 100, initialRows = 24)
+        val stream = buildString {
+            append("```kotlin\r\n")
+            for (i in 1..150) {
+                append("\u001B[38;2;122;194;156mval line$i = \"payload_$i\"\u001B[0m\r\n")
+            }
+            append("```\r\n")
+        }
+        vt.feed(stream.toByteArray(StandardCharsets.UTF_8))
+
+        val (_, rows, sb) = vt.metrics()
+        val snap = vt.extractLogicalSnapshot(centerVirtualRow = sb + rows - 5, radiusRows = 160)
+        val doc = TerminalEditorialFormatter.format(snap)
+
+        val codeBlocks = doc.blocks.filterIsInstance<EditorialBlock.CodeBlock>()
+        assertTrue("Expected oversized code block to split into >= 2 safe chunks, got ${codeBlocks.size}", codeBlocks.size >= 2)
+        assertEquals("kotlin", codeBlocks.first().languageHint)
+        for (blk in codeBlocks) {
+            assertTrue("Chunk text exceeded 3600 chars: ${blk.text.length}", blk.text.length <= 3_600)
+            assertTrue("Chunk lines exceeded 50", blk.text.count { it == '\n' } < 50)
+            assertTrue("Chunk preserved styled runs", blk.runs.isNotEmpty())
+            assertTrue("All runs stay in bounds", blk.runs.all { it.startChar in 0..blk.text.length && it.endChar in it.startChar..blk.text.length })
+        }
+    }
 }

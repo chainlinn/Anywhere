@@ -36,6 +36,8 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.withTimeoutOrNull
+import java.util.LinkedHashMap
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
@@ -96,6 +98,20 @@ class AnywhereRepository(private val appContext: Context) {
     private var activeAttachDesiredCols: Int = 60
     @Volatile
     private var activeAttachDesiredRows: Int = 28
+
+    // Lightweight 2-slot LRU cache of recently detached terminal emulators so back-and-forth
+    // peeking on weak networks paints in 0ms and reattaches with a compact 400-line delta replay.
+    private data class CachedTerminalView(
+        val emulator: VtEmulator,
+        val loadedHistoryLines: Int,
+        val savedAtMs: Long,
+    )
+    private val terminalCacheLock = Any()
+    private val recentTerminalCache = object : LinkedHashMap<String, CachedTerminalView>(4, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, CachedTerminalView>?): Boolean {
+            return size > MAX_CACHED_TERMINALS
+        }
+    }
 
     @Volatile
     private var systemNetworkAvailable: Boolean = true
@@ -1403,7 +1419,21 @@ class AnywhereRepository(private val appContext: Context) {
         val initRows = if (fitMode) rows.coerceIn(12, 90) else term.record.rows.coerceIn(16, 120)
         activeAttachDesiredCols = initCols
         activeAttachDesiredRows = initRows
-        val emulator = VtEmulator(initialCols = initCols, initialRows = initRows)
+
+        val cached = synchronized(terminalCacheLock) { recentTerminalCache.remove(globalKey) }
+        val hasWarmCache = cached != null &&
+            (System.currentTimeMillis() - cached.savedAtMs) <= TERMINAL_CACHE_TTL_MS
+        val emulator = if (hasWarmCache) {
+            cached!!.emulator.also {
+                val (c, r, _) = it.metrics()
+                if (fitMode && (c != initCols || r != initRows)) {
+                    it.resize(initCols, initRows)
+                }
+            }
+        } else {
+            VtEmulator(initialCols = initCols, initialRows = initRows)
+        }
+        val historyLines = if (hasWarmCache) REATTACH_HISTORY_LINES else INITIAL_ATTACH_HISTORY_LINES
 
         _state.update {
             it.copy(
@@ -1419,6 +1449,9 @@ class AnywhereRepository(private val appContext: Context) {
                     isConnected = false,
                     isConnecting = true,
                     fitPhoneMode = fitMode,
+                    loadedHistoryLines = historyLines,
+                    canLoadMoreHistory = historyLines < MAX_EXPANDED_HISTORY_LINES,
+                    isSyncingReplay = hasWarmCache,
                 ),
             )
         }
@@ -1433,6 +1466,8 @@ class AnywhereRepository(private val appContext: Context) {
             fitMode = fitMode,
             reqCols = initCols,
             reqRows = initRows,
+            historyLines = historyLines,
+            maxStagingMs = NORMAL_MAX_STAGING_MS,
         )
     }
 
@@ -1459,7 +1494,15 @@ class AnywhereRepository(private val appContext: Context) {
         _state.update { s ->
             val cur = s.activeTerminal
             if (cur?.globalKey == act.globalKey) {
-                s.copy(activeTerminal = cur.copy(isConnecting = true, errorMessage = "正在重新接入终端流…"))
+                s.copy(
+                    activeTerminal = cur.copy(
+                        isConnecting = true,
+                        isSyncingReplay = true,
+                        loadedHistoryLines = REATTACH_HISTORY_LINES,
+                        canLoadMoreHistory = REATTACH_HISTORY_LINES < MAX_EXPANDED_HISTORY_LINES,
+                        errorMessage = "正在重新接入终端流…",
+                    ),
+                )
             } else {
                 s
             }
@@ -1472,6 +1515,63 @@ class AnywhereRepository(private val appContext: Context) {
             fitMode = act.fitPhoneMode,
             reqCols = targetCols,
             reqRows = targetRows,
+            historyLines = REATTACH_HISTORY_LINES,
+            maxStagingMs = NORMAL_MAX_STAGING_MS,
+        )
+    }
+
+    /**
+     * On-demand history expansion (`400/1200 -> 4000 -> 12000` lines) triggered explicitly when the user
+     * wants deeper scrollback, using silent dual-buffer catch-up so the current viewport never flashes blank.
+     */
+    fun loadMoreTerminalHistory() {
+        val act = _state.value.activeTerminal ?: return
+        val nextHistory = when {
+            act.loadedHistoryLines < MEDIUM_EXPANDED_HISTORY_LINES -> MEDIUM_EXPANDED_HISTORY_LINES
+            act.loadedHistoryLines < MAX_EXPANDED_HISTORY_LINES -> MAX_EXPANDED_HISTORY_LINES
+            else -> {
+                flashToast("已加载最大历史深度（$MAX_EXPANDED_HISTORY_LINES 行）")
+                return
+            }
+        }
+        val oldCh = activeAttachChannel
+        val oldClient = activeAttachClient
+        activeAttachEpoch.incrementAndGet()
+        activeAttachJob?.cancel()
+        activeAttachChannel = null
+        activeAttachClient = null
+        if (oldCh != null && oldClient != null && !oldClient.isClosed) {
+            oldClient.detachStream(oldCh)
+        }
+        val (curCols, curRows, _) = act.emulator.metrics()
+        val targetCols = if (act.fitPhoneMode) activeAttachDesiredCols.coerceIn(30, 200) else curCols
+        val targetRows = if (act.fitPhoneMode) activeAttachDesiredRows.coerceIn(12, 90) else curRows
+        _state.update { s ->
+            val cur = s.activeTerminal
+            if (cur?.globalKey == act.globalKey) {
+                s.copy(
+                    activeTerminal = cur.copy(
+                        isSyncingReplay = true,
+                        loadedHistoryLines = nextHistory,
+                        canLoadMoreHistory = nextHistory < MAX_EXPANDED_HISTORY_LINES,
+                        errorMessage = null,
+                    ),
+                )
+            } else {
+                s
+            }
+        }
+        launchAttachStream(
+            globalKey = act.globalKey,
+            hostId = act.hostId,
+            address = act.address,
+            emulator = act.emulator,
+            fitMode = act.fitPhoneMode,
+            reqCols = targetCols,
+            reqRows = targetRows,
+            historyLines = nextHistory,
+            maxStagingMs = EXPANDED_MAX_STAGING_MS,
+            onReplayCommittedToast = "已加载最近 $nextHistory 行历史",
         )
     }
 
@@ -1483,6 +1583,9 @@ class AnywhereRepository(private val appContext: Context) {
         fitMode: Boolean,
         reqCols: Int,
         reqRows: Int,
+        historyLines: Int = INITIAL_ATTACH_HISTORY_LINES,
+        maxStagingMs: Long = NORMAL_MAX_STAGING_MS,
+        onReplayCommittedToast: String? = null,
     ) {
         val myAttachEpoch = activeAttachEpoch.incrementAndGet()
         activeAttachJob?.cancel()
@@ -1510,6 +1613,7 @@ class AnywhereRepository(private val appContext: Context) {
                                 activeTerminal = cur.copy(
                                     isConnected = false,
                                     isConnecting = canAutoRecover,
+                                    isSyncingReplay = false,
                                     errorMessage = waitMsg,
                                 ),
                             )
@@ -1533,7 +1637,7 @@ class AnywhereRepository(private val appContext: Context) {
                     rows = if (fitMode) reqRows else 0,
                     observe = false,
                     resumed = !fitMode, // Desktop Wide mode: non-intrusive, never steals Mac split size!
-                    history = ATTACH_HISTORY_LINES,
+                    history = historyLines,
                     display = if (fitMode) facts else null,
                 )
                 if (activeAttachEpoch.get() != myAttachEpoch) {
@@ -1542,76 +1646,199 @@ class AnywhereRepository(private val appContext: Context) {
                 }
                 activeAttachClient = client
                 activeAttachChannel = attached.channel
-                // Boost initial stream flow-control window so full multi-thousand-line history streams in one burst
-                client.sendCredit(attached.channel, WireLimits.EVENT_CREDIT_BOOST)
-                if (!fitMode && attached.terminal.cols > 1 && attached.terminal.rows > 1) {
-                    _terminalFrameTick.value = emulator.resize(attached.terminal.cols, attached.terminal.rows)
+                // Keep attach flow-control window modest (matching desktop herdr-app; NO +1 MiB burst)
+                // so weak-network replays never starve SSH heartbeat RPCs or interactive keystrokes!
+                val stageCols = if (!fitMode && attached.terminal.cols > 1) {
+                    attached.terminal.cols.coerceIn(40, 240)
+                } else {
+                    reqCols.coerceIn(30, 220)
                 }
+                val stageRows = if (!fitMode && attached.terminal.rows > 1) {
+                    attached.terminal.rows.coerceIn(16, 120)
+                } else {
+                    reqRows.coerceIn(12, 120)
+                }
+                val staging = VtEmulator(initialCols = stageCols, initialRows = stageRows)
+
                 _state.update { s ->
                     val cur = s.activeTerminal
                     if (cur?.globalKey == globalKey) {
-                        s.copy(activeTerminal = cur.copy(isConnected = true, isConnecting = false, errorMessage = null))
+                        s.copy(
+                            activeTerminal = cur.copy(
+                                isConnected = true,
+                                isConnecting = false,
+                                isSyncingReplay = true,
+                                errorMessage = null,
+                            ),
+                        )
                     } else {
                         s
                     }
                 }
                 if (fitMode) client.sendFocus(attached.channel, true)
 
-                // Zero-blackout attach: keep previous screen visible until the first fresh replay chunk arrives!
-                var clearedForReplay = false
                 var uncredited = 0
-                for (ev in attached.stream) {
+                fun creditIfNeeded(chunkBytes: Int) {
+                    uncredited += chunkBytes
+                    if (uncredited >= WireLimits.CREDIT_BATCH_THRESHOLD || chunkBytes < 4_096) {
+                        client.sendCredit(attached.channel, uncredited)
+                        uncredited = 0
+                    }
+                }
+
+                fun handleTerminalClosed() {
+                    if (activeAttachChannel == attached.channel) activeAttachChannel = null
+                    if (activeAttachClient === client) activeAttachClient = null
+                    _state.update { s ->
+                        val cur = s.activeTerminal
+                        if (cur?.globalKey == globalKey) {
+                            s.copy(
+                                activeTerminal = cur.copy(
+                                    isConnected = false,
+                                    isConnecting = false,
+                                    isSyncingReplay = false,
+                                    errorMessage = "终端进程已结束",
+                                ),
+                            )
+                        } else {
+                            s
+                        }
+                    }
+                }
+
+                fun handleStreamLost() {
+                    if (activeAttachChannel == attached.channel) activeAttachChannel = null
+                    if (activeAttachClient === client) activeAttachClient = null
+                    val hostAutoRecover = session.isEnabled() && !session.isHardPaused()
+                    _state.update { s ->
+                        val cur = s.activeTerminal
+                        if (cur?.globalKey == globalKey) {
+                            s.copy(
+                                activeTerminal = cur.copy(
+                                    isConnected = false,
+                                    isConnecting = hostAutoRecover,
+                                    isSyncingReplay = false,
+                                    errorMessage = if (hostAutoRecover) "连接已断开，正在自动重连…" else "连接已断开",
+                                ),
+                            )
+                        } else {
+                            s
+                        }
+                    }
+                    val freshClient = session.currentClient()
+                    if (freshClient != null && freshClient !== client && activeAttachEpoch.get() == myAttachEpoch) {
+                        ensureActiveTerminalAttached()
+                    }
+                }
+
+                fun commitStaging() {
+                    val gen = emulator.adoptFrom(staging)
+                    _terminalFrameTick.value = gen
+                    _state.update { s ->
+                        val cur = s.activeTerminal
+                        if (cur?.globalKey == globalKey) {
+                            s.copy(activeTerminal = cur.copy(isSyncingReplay = false))
+                        } else {
+                            s
+                        }
+                    }
+                    if (!onReplayCommittedToast.isNullOrBlank()) {
+                        flashToast(onReplayCommittedToast)
+                    }
+                }
+
+                // Phase 1: Dual-buffer silent replay catch-up.
+                // Eats the initial history replay off-screen and swaps atomically in 1 frame once
+                // the burst settles (140ms quiet) or reaches maxStagingMs — zero "scroll from line 1" flicker!
+                var stagedBytes = 0
+                var burstStartMs = 0L
+                var stagingActive = true
+                while (stagingActive && activeAttachEpoch.get() == myAttachEpoch) {
+                    val recv = if (stagedBytes == 0) {
+                        attached.stream.receiveCatching()
+                    } else {
+                        withTimeoutOrNull(REPLAY_IDLE_SETTLE_MS) { attached.stream.receiveCatching() }
+                    }
                     if (activeAttachEpoch.get() != myAttachEpoch) break
-                    when (ev) {
+                    if (recv == null) {
+                        // Replay burst settled cleanly -> atomic single-frame swap!
+                        commitStaging()
+                        stagingActive = false
+                        break
+                    }
+                    if (recv.isClosed) {
+                        if (stagedBytes > 0) commitStaging()
+                        handleStreamLost()
+                        return@launch
+                    }
+                    when (val ev = recv.getOrNull()) {
                         is StreamEvent.Data -> {
-                            if (!clearedForReplay) {
-                                emulator.resetForAttach()
-                                clearedForReplay = true
-                            }
-                            val gen = emulator.feed(ev.bytes)
-                            _terminalFrameTick.value = gen
-                            uncredited += ev.bytes.size
-                            if (uncredited >= WireLimits.CREDIT_BATCH_THRESHOLD || ev.bytes.size < 4_096) {
-                                client.sendCredit(attached.channel, uncredited)
-                                uncredited = 0
+                            if (stagedBytes == 0) burstStartMs = System.currentTimeMillis()
+                            staging.feed(ev.bytes)
+                            stagedBytes += ev.bytes.size
+                            creditIfNeeded(ev.bytes.size)
+                            if (System.currentTimeMillis() - burstStartMs >= maxStagingMs) {
+                                commitStaging()
+                                stagingActive = false
                             }
                         }
                         is StreamEvent.Closed -> {
-                            if (activeAttachChannel == attached.channel) activeAttachChannel = null
-                            if (activeAttachClient === client) activeAttachClient = null
-                            _state.update { s ->
-                                val cur = s.activeTerminal
-                                if (cur?.globalKey == globalKey) {
-                                    s.copy(activeTerminal = cur.copy(isConnected = false, isConnecting = false, errorMessage = "终端进程已结束"))
-                                } else {
-                                    s
-                                }
+                            if (stagedBytes > 0) commitStaging()
+                            handleTerminalClosed()
+                            return@launch
+                        }
+                        StreamEvent.Lost, null -> {
+                            if (stagedBytes > 0) commitStaging()
+                            handleStreamLost()
+                            return@launch
+                        }
+                    }
+                }
+
+                // Phase 2: Steady live streaming with 33ms burst coalescing (0ms interactive echo latency).
+                var dirtyFrame = false
+                var pendingGen = _terminalFrameTick.value
+                var lastPublishMs = System.currentTimeMillis()
+                while (activeAttachEpoch.get() == myAttachEpoch) {
+                    val recv = if (dirtyFrame) {
+                        withTimeoutOrNull(LIVE_FRAME_COALESCE_MS) { attached.stream.receiveCatching() }
+                    } else {
+                        attached.stream.receiveCatching()
+                    }
+                    if (activeAttachEpoch.get() != myAttachEpoch) break
+                    if (recv == null) {
+                        _terminalFrameTick.value = pendingGen
+                        dirtyFrame = false
+                        lastPublishMs = System.currentTimeMillis()
+                        continue
+                    }
+                    if (recv.isClosed) {
+                        if (dirtyFrame) _terminalFrameTick.value = pendingGen
+                        handleStreamLost()
+                        break
+                    }
+                    when (val ev = recv.getOrNull()) {
+                        is StreamEvent.Data -> {
+                            val gen = emulator.feed(ev.bytes)
+                            val now = System.currentTimeMillis()
+                            if (ev.bytes.size <= 512 || now - lastPublishMs >= LIVE_FRAME_COALESCE_MS) {
+                                _terminalFrameTick.value = gen
+                                dirtyFrame = false
+                                lastPublishMs = now
+                            } else {
+                                pendingGen = gen
+                                dirtyFrame = true
                             }
+                            creditIfNeeded(ev.bytes.size)
+                        }
+                        is StreamEvent.Closed -> {
+                            if (dirtyFrame) _terminalFrameTick.value = pendingGen
+                            handleTerminalClosed()
                             break
                         }
-                        StreamEvent.Lost -> {
-                            if (activeAttachChannel == attached.channel) activeAttachChannel = null
-                            if (activeAttachClient === client) activeAttachClient = null
-                            val hostAutoRecover = session.isEnabled() && !session.isHardPaused()
-                            _state.update { s ->
-                                val cur = s.activeTerminal
-                                if (cur?.globalKey == globalKey) {
-                                    s.copy(
-                                        activeTerminal = cur.copy(
-                                            isConnected = false,
-                                            isConnecting = hostAutoRecover,
-                                            errorMessage = if (hostAutoRecover) "连接已断开，正在自动重连…" else "连接已断开",
-                                        ),
-                                    )
-                                } else {
-                                    s
-                                }
-                            }
-                            // If HostSession already flipped to a brand-new client while we exited, reattach right away!
-                            val freshClient = session.currentClient()
-                            if (freshClient != null && freshClient !== client && activeAttachEpoch.get() == myAttachEpoch) {
-                                ensureActiveTerminalAttached()
-                            }
+                        StreamEvent.Lost, null -> {
+                            if (dirtyFrame) _terminalFrameTick.value = pendingGen
+                            handleStreamLost()
                             break
                         }
                     }
@@ -1629,6 +1856,7 @@ class AnywhereRepository(private val appContext: Context) {
                                 activeTerminal = cur.copy(
                                     isConnecting = willRecover,
                                     isConnected = false,
+                                    isSyncingReplay = false,
                                     errorMessage = if (willRecover) "连接中断，等待节点恢复后自动接入…" else (t.message ?: "附加失败"),
                                 ),
                             )
@@ -1714,6 +1942,8 @@ class AnywhereRepository(private val appContext: Context) {
                         fitMode = false,
                         reqCols = 0,
                         reqRows = 0,
+                        historyLines = REATTACH_HISTORY_LINES,
+                        maxStagingMs = NORMAL_MAX_STAGING_MS,
                     )
                 }
             }
@@ -1786,7 +2016,8 @@ class AnywhereRepository(private val appContext: Context) {
             val client = sessions[term.hostId]?.currentClient() ?: return@launch
             runCatching { client.killTerminal(term.record.address) }
                 .onSuccess {
-                    if (_state.value.activeTerminal?.globalKey == globalKey) detachActiveTerminal()
+                    if (_state.value.activeTerminal?.globalKey == globalKey) detachActiveTerminal(cacheView = false)
+                    synchronized(terminalCacheLock) { recentTerminalCache.remove(globalKey) }
                     flashToast("已结束 ${term.displayName}")
                 }
                 .onFailure { flashToast("结束失败: ${it.message}") }
@@ -1810,7 +2041,20 @@ class AnywhereRepository(private val appContext: Context) {
         }
     }
 
-    fun detachActiveTerminal() {
+    fun detachActiveTerminal(cacheView: Boolean = true) {
+        val current = _state.value.activeTerminal
+        if (cacheView && current != null) {
+            val (_, _, sb) = current.emulator.metrics()
+            if (sb > 0 || current.isConnected) {
+                synchronized(terminalCacheLock) {
+                    recentTerminalCache[current.globalKey] = CachedTerminalView(
+                        emulator = current.emulator,
+                        loadedHistoryLines = current.loadedHistoryLines,
+                        savedAtMs = System.currentTimeMillis(),
+                    )
+                }
+            }
+        }
         activeAttachEpoch.incrementAndGet()
         activeAttachJob?.cancel()
         activeAttachJob = null
@@ -1849,7 +2093,16 @@ class AnywhereRepository(private val appContext: Context) {
         private const val MAX_RADAR_SUMMARIES = 12
         private const val WORKING_SUMMARY_COOLDOWN_MS = 25_000L
         private const val AUTO_UPDATE_INTERVAL_MS = 6L * 60L * 60L * 1000L
-        private const val ATTACH_HISTORY_LINES = 20_000
+        private const val INITIAL_ATTACH_HISTORY_LINES = 1_200
+        private const val REATTACH_HISTORY_LINES = 400
+        private const val MEDIUM_EXPANDED_HISTORY_LINES = 4_000
+        private const val MAX_EXPANDED_HISTORY_LINES = 12_000
+        private const val REPLAY_IDLE_SETTLE_MS = 140L
+        private const val NORMAL_MAX_STAGING_MS = 900L
+        private const val EXPANDED_MAX_STAGING_MS = 2_400L
+        private const val LIVE_FRAME_COALESCE_MS = 33L
+        private const val MAX_CACHED_TERMINALS = 2
+        private const val TERMINAL_CACHE_TTL_MS = 5L * 60L * 1000L
 
         private fun cleanScreenLines(raw: String?): List<String> {
             if (raw.isNullOrBlank()) return emptyList()

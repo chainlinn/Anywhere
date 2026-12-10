@@ -55,6 +55,7 @@ import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DeleteForever
+import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.Keyboard
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.KeyboardArrowUp
@@ -124,9 +125,11 @@ import dev.anywhere.core.vt.CellAttr
 import dev.anywhere.core.vt.SpecialKey
 import dev.anywhere.core.vt.TerminalPalette
 import dev.anywhere.core.vt.VtLogicalTextSnapshot
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlin.math.abs
 import kotlin.math.ceil
 import kotlin.math.floor
@@ -172,6 +175,7 @@ fun TerminalScreen(
     onResize: (Int, Int) -> Unit,
     onSetFitMode: (Boolean, Int, Int) -> Unit,
     onFontSpChange: (Float) -> Unit,
+    onLoadMoreHistory: () -> Unit = {},
     onInterrupt: () -> Unit,
     onKill: () -> Unit,
     onShowToast: (String) -> Unit,
@@ -197,7 +201,10 @@ fun TerminalScreen(
     var dpadOpen by remember { mutableStateOf(false) }
     var menuExpanded by remember { mutableStateOf(false) }
     var confirmKillOpen by remember { mutableStateOf(false) }
-    var copyOverlaySnapshot by remember(terminal.globalKey) { mutableStateOf<VtLogicalTextSnapshot?>(null) }
+    var copyOverlayPayload by remember(terminal.globalKey) {
+        mutableStateOf<Pair<VtLogicalTextSnapshot, EditorialDocument>?>(null)
+    }
+    var copyExtractJob by remember(terminal.globalKey) { mutableStateOf<Job?>(null) }
     var canvasSize by remember { mutableStateOf(IntSize.Zero) }
 
     // 2D Camera state (read inside Canvas DrawScope -> ZERO recompositions on pan/zoom/stream!)
@@ -301,6 +308,57 @@ fun TerminalScreen(
     }
     val showJumpBottom by remember(baseCellH, terminal.globalKey) {
         derivedStateOf { scrollFromBottomPx.value > baseCellH * 1.6f }
+    }
+    val showLoadMoreHistoryTop by remember(
+        terminal.globalKey,
+        terminal.canLoadMoreHistory,
+        terminal.isConnected,
+        terminal.isSyncingReplay,
+        terminal.isConnecting,
+        terminal.errorMessage,
+        terminal.fitPhoneMode,
+        baseCellH,
+        viewportH,
+    ) {
+        derivedStateOf {
+            if (!terminal.canLoadMoreHistory ||
+                !terminal.isConnected ||
+                terminal.isSyncingReplay ||
+                terminal.isConnecting ||
+                !terminal.errorMessage.isNullOrBlank()
+            ) {
+                return@derivedStateOf false
+            }
+            @Suppress("UNUSED_VARIABLE")
+            val t = frameTickState.value
+            val (_, rows, sbCount) = terminal.emulator.metrics()
+            if (sbCount <= 0) return@derivedStateOf false
+            val effScale = if (terminal.fitPhoneMode) 1f else wideScale.value
+            val cellH = (baseCellH * effScale).coerceAtLeast(1f)
+            val maxScrollBottom = ((sbCount + rows) * cellH - viewportH).coerceAtLeast(0f)
+            maxScrollBottom > cellH * 2f && scrollFromBottomPx.value >= maxScrollBottom - cellH * 1.5f
+        }
+    }
+
+    fun openCopyOverlayAsync(centerVirtualRow: Int, centerCol: Int = -1) {
+        copyExtractJob?.cancel()
+        copyExtractJob = scope.launch {
+            val result = runCatching {
+                withContext(Dispatchers.Default) {
+                    val snap = terminal.emulator.extractLogicalSnapshot(
+                        centerVirtualRow = centerVirtualRow,
+                        centerCol = centerCol,
+                    )
+                    val doc = TerminalEditorialFormatter.format(snap)
+                    snap to doc
+                }
+            }
+            result.onSuccess { payload ->
+                copyOverlayPayload = payload
+            }.onFailure {
+                onShowToast("内容过长，请尝试复制当前屏幕")
+            }
+        }
     }
     val statusColor = when (terminal.statusWord) {
         "blocked", "error" -> c.blocked
@@ -462,6 +520,16 @@ fun TerminalScreen(
                             onInterrupt()
                         },
                     )
+                    if (terminal.canLoadMoreHistory && terminal.isConnected && !terminal.isSyncingReplay) {
+                        DropdownMenuItem(
+                            text = { Text("加载更早历史", color = c.foreground, fontSize = 13.sp) },
+                            leadingIcon = { Icon(Icons.Rounded.History, null, tint = c.accent, modifier = Modifier.size(18.dp)) },
+                            onClick = {
+                                menuExpanded = false
+                                onLoadMoreHistory()
+                            },
+                        )
+                    }
                     DropdownMenuItem(
                         text = { Text("自由选字 / 复制", color = c.foreground, fontSize = 13.sp) },
                         leadingIcon = { Icon(Icons.Rounded.SelectAll, null, tint = c.accent, modifier = Modifier.size(18.dp)) },
@@ -477,7 +545,7 @@ fun TerminalScreen(
                             val bottomVirtualRow = floor((totalContentH - clampedScroll - cellH * 0.5f) / cellH)
                                 .toInt()
                                 .coerceIn(0, (totalLines - 1).coerceAtLeast(0))
-                            copyOverlaySnapshot = terminal.emulator.extractLogicalSnapshot(centerVirtualRow = bottomVirtualRow, radiusRows = 110)
+                            openCopyOverlayAsync(centerVirtualRow = bottomVirtualRow)
                         },
                     )
                     DropdownMenuItem(
@@ -485,9 +553,16 @@ fun TerminalScreen(
                         leadingIcon = { Icon(Icons.Rounded.ContentCopy, null, tint = c.muted, modifier = Modifier.size(18.dp)) },
                         onClick = {
                             menuExpanded = false
-                            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                            cm?.setPrimaryClip(ClipData.newPlainText("Terminal Screen", terminal.emulator.dumpVisibleText()))
-                            onShowToast("已复制当前屏幕")
+                            scope.launch {
+                                val text = withContext(Dispatchers.Default) {
+                                    terminal.emulator.dumpVisibleText().take(180_000)
+                                }
+                                val copied = runCatching {
+                                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                    cm?.setPrimaryClip(ClipData.newPlainText("Terminal Screen", text))
+                                }.isSuccess
+                                onShowToast(if (copied) "已复制当前屏幕" else "复制失败")
+                            }
                         },
                     )
                     HorizontalDivider(color = c.border)
@@ -566,10 +641,9 @@ fun TerminalScreen(
                                 val hitRow = floor((topVirtualY + (downPos.y - padVPx).coerceAtLeast(0f)) / cellH)
                                     .toInt()
                                     .coerceIn(0, (totalLines - 1).coerceAtLeast(0))
-                                copyOverlaySnapshot = terminal.emulator.extractLogicalSnapshot(
+                                openCopyOverlayAsync(
                                     centerVirtualRow = hitRow,
                                     centerCol = hitCol,
-                                    radiusRows = 110,
                                 )
                             }
                         }
@@ -932,8 +1006,8 @@ fun TerminalScreen(
                 }
             }
 
-            // Connecting / Error Status Pill
-            if (terminal.isConnecting || !terminal.errorMessage.isNullOrBlank()) {
+            // Connecting / Silent Replay Sync / Error Status Pill
+            if (terminal.isConnecting || terminal.isSyncingReplay || !terminal.errorMessage.isNullOrBlank()) {
                 Row(
                     modifier = Modifier
                         .align(Alignment.TopCenter)
@@ -945,15 +1019,50 @@ fun TerminalScreen(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(7.dp),
                 ) {
-                    if (terminal.isConnecting) {
+                    if (terminal.isConnecting || terminal.isSyncingReplay) {
                         CircularProgressIndicator(modifier = Modifier.size(12.dp), strokeWidth = 1.6.dp, color = c.accent)
                         Text(
-                            text = terminal.errorMessage?.takeIf { it.isNotBlank() } ?: "正在同步二进制终端流…",
+                            text = terminal.errorMessage?.takeIf { it.isNotBlank() }
+                                ?: if (terminal.isSyncingReplay && terminal.isConnected) "正在同步最新画面…" else "正在连接终端流…",
                             color = c.foreground,
                             fontSize = 11.5.sp,
                         )
                     } else {
                         Text(terminal.errorMessage.orEmpty(), color = c.blocked, fontSize = 11.5.sp)
+                    }
+                }
+            } else {
+                // On-demand deeper history pill when user reaches top of scrollback
+                androidx.compose.animation.AnimatedVisibility(
+                    visible = showLoadMoreHistoryTop,
+                    enter = fadeIn(tween(140)),
+                    exit = fadeOut(tween(120)),
+                    modifier = Modifier
+                        .align(Alignment.TopCenter)
+                        .padding(top = 10.dp),
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .clip(CircleShape)
+                            .background(c.popover.copy(alpha = 0.94f))
+                            .border(0.8.dp, c.accent.copy(alpha = 0.42f), CircleShape)
+                            .clickable { onLoadMoreHistory() }
+                            .padding(horizontal = 12.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.History,
+                            contentDescription = "加载更早历史",
+                            tint = c.accent,
+                            modifier = Modifier.size(13.5.dp),
+                        )
+                        Text(
+                            text = "加载更早历史",
+                            color = c.accent,
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.Medium,
+                        )
                     }
                 }
             }
@@ -1128,15 +1237,16 @@ fun TerminalScreen(
 
     // Zero-overhead Apple Smoked-Glass Smart Copy Overlay (triggered on stationary long-press or overflow menu)
     AnimatedVisibility(
-        visible = copyOverlaySnapshot != null,
+        visible = copyOverlayPayload != null,
         enter = fadeIn(tween(150)),
         exit = fadeOut(tween(120)),
     ) {
-        copyOverlaySnapshot?.let { snap ->
+        copyOverlayPayload?.let { (snap, doc) ->
             TerminalSmartCopyOverlay(
                 snapshot = snap,
+                precomputedDoc = doc,
                 vtPalette = vtPalette,
-                onDismiss = { copyOverlaySnapshot = null },
+                onDismiss = { copyOverlayPayload = null },
                 onShowToast = onShowToast,
             )
         }

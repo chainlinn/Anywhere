@@ -37,7 +37,7 @@ class VtViewportSlice(
 class VtEmulator(
     initialCols: Int = 80,
     initialRows: Int = 24,
-    private val maxScrollback: Int = 20_000,
+    private val maxScrollback: Int = DEFAULT_MAX_SCROLLBACK,
 ) {
     private val lock = Any()
 
@@ -140,6 +140,150 @@ class VtEmulator(
         generation
     }
 
+    /**
+     * Atomically replaces this emulator's entire visible grid, scrollback, modes, hyperlinks,
+     * and in-flight UTF-8/CSI parser state with a private staging emulator after a silent
+     * background replay burst completes — zero flicker, zero "scroll from line 1" animation.
+     *
+     * Lock-order safe: snapshots [source] under its own lock first, then installs under [lock].
+     */
+    fun adoptFrom(source: VtEmulator): Long {
+        val stateSnap = source.exportTransferState()
+        return synchronized(lock) {
+            cols = stateSnap.cols
+            rows = stateSnap.rows
+            mainGrid = stateSnap.mainGrid
+            altGrid = stateSnap.altGrid
+            clearScrollback()
+            if (sbCapacity > 0 && stateSnap.scrollbackRows.isNotEmpty()) {
+                val keepStart = (stateSnap.scrollbackRows.size - sbCapacity).coerceAtLeast(0)
+                val keepCount = stateSnap.scrollbackRows.size - keepStart
+                for (i in 0 until keepCount) {
+                    sbRing[i] = stateSnap.scrollbackRows[keepStart + i]
+                }
+                sbHead = 0
+                sbCount = keepCount
+            }
+            usingAlt = stateSnap.usingAlt
+            curRow = stateSnap.curRow
+            curCol = stateSnap.curCol
+            pendingWrap = stateSnap.pendingWrap
+            savedMainRow = stateSnap.savedMainRow
+            savedMainCol = stateSnap.savedMainCol
+            savedRow = stateSnap.savedRow
+            savedCol = stateSnap.savedCol
+            scrollTop = stateSnap.scrollTop
+            scrollBottom = stateSnap.scrollBottom
+            curFg = stateSnap.curFg
+            curBg = stateSnap.curBg
+            curAttrs = stateSnap.curAttrs
+            curLinkId = stateSnap.curLinkId
+            hyperlinkList.clear()
+            hyperlinkList.addAll(stateSnap.hyperlinks)
+            hyperlinkIndex.clear()
+            hyperlinkList.forEachIndexed { idx, uri -> hyperlinkIndex[uri] = idx + 1 }
+            cursorVisible = stateSnap.cursorVisible
+            appCursorMode = stateSnap.appCursorMode
+            bracketedPasteMode = stateSnap.bracketedPasteMode
+            autoWrapMode = stateSnap.autoWrapMode
+            mouseTrackingMask = stateSnap.mouseTrackingMask
+            mouseSgrMode = stateSnap.mouseSgrMode
+            altScrollMode = stateSnap.altScrollMode
+            windowTitle = stateSnap.windowTitle
+            utf8Cp = stateSnap.utf8Cp
+            utf8Remaining = stateSnap.utf8Remaining
+            state = stateSnap.parseState
+            escIntermediate = stateSnap.escIntermediate
+            csiBuf.setLength(0)
+            csiBuf.append(stateSnap.csiBufText)
+            oscLen = stateSnap.oscLen.coerceIn(0, oscBytes.size)
+            if (oscLen > 0) {
+                System.arraycopy(stateSnap.oscSnapshot, 0, oscBytes, 0, oscLen)
+            }
+            generation++
+            generation
+        }
+    }
+
+    private class TransferState(
+        val cols: Int,
+        val rows: Int,
+        val mainGrid: Array<VtRow>,
+        val altGrid: Array<VtRow>,
+        val scrollbackRows: Array<VtRow?>,
+        val usingAlt: Boolean,
+        val curRow: Int,
+        val curCol: Int,
+        val pendingWrap: Boolean,
+        val savedMainRow: Int,
+        val savedMainCol: Int,
+        val savedRow: Int,
+        val savedCol: Int,
+        val scrollTop: Int,
+        val scrollBottom: Int,
+        val curFg: Int,
+        val curBg: Int,
+        val curAttrs: Int,
+        val curLinkId: Int,
+        val hyperlinks: List<String>,
+        val cursorVisible: Boolean,
+        val appCursorMode: Boolean,
+        val bracketedPasteMode: Boolean,
+        val autoWrapMode: Boolean,
+        val mouseTrackingMask: Int,
+        val mouseSgrMode: Boolean,
+        val altScrollMode: Boolean,
+        val windowTitle: String,
+        val utf8Cp: Int,
+        val utf8Remaining: Int,
+        val parseState: ParseState,
+        val escIntermediate: Char,
+        val csiBufText: String,
+        val oscSnapshot: ByteArray,
+        val oscLen: Int,
+    )
+
+    private fun exportTransferState(): TransferState = synchronized(lock) {
+        val sbCopy = Array<VtRow?>(sbCount) { i -> sbRing[(sbHead + i) % sbCapacity] }
+        TransferState(
+            cols = cols,
+            rows = rows,
+            mainGrid = mainGrid,
+            altGrid = altGrid,
+            scrollbackRows = sbCopy,
+            usingAlt = usingAlt,
+            curRow = curRow,
+            curCol = curCol,
+            pendingWrap = pendingWrap,
+            savedMainRow = savedMainRow,
+            savedMainCol = savedMainCol,
+            savedRow = savedRow,
+            savedCol = savedCol,
+            scrollTop = scrollTop,
+            scrollBottom = scrollBottom,
+            curFg = curFg,
+            curBg = curBg,
+            curAttrs = curAttrs,
+            curLinkId = curLinkId,
+            hyperlinks = ArrayList(hyperlinkList),
+            cursorVisible = cursorVisible,
+            appCursorMode = appCursorMode,
+            bracketedPasteMode = bracketedPasteMode,
+            autoWrapMode = autoWrapMode,
+            mouseTrackingMask = mouseTrackingMask,
+            mouseSgrMode = mouseSgrMode,
+            altScrollMode = altScrollMode,
+            windowTitle = windowTitle,
+            utf8Cp = utf8Cp,
+            utf8Remaining = utf8Remaining,
+            parseState = state,
+            escIntermediate = escIntermediate,
+            csiBufText = csiBuf.toString(),
+            oscSnapshot = oscBytes.copyOf(oscLen),
+            oscLen = oscLen,
+        )
+    }
+
     fun scrollModes(): Triple<Boolean, Boolean, Boolean> = synchronized(lock) {
         Triple(usingAlt, mouseTrackingMask != 0, mouseSgrMode)
     }
@@ -236,11 +380,20 @@ class VtEmulator(
      * Extracts a frozen rich logical-line snapshot centered on [centerVirtualRow], automatically
      * unwrapping soft-wrapped rows (`VtRow.wrapped`), preserving full ANSI SGR style runs, and
      * resolving any OSC 8 hyperlinks (including the exact URI under [centerCol] if provided).
+     *
+     * Hard-bounded against runaway soft-wrapped output (minified JSON, binary/log dumps, huge diffs):
+     * - Soft-wrap boundary expansion is capped at [MAX_WRAP_EXPAND_ROWS] rows in each direction
+     * - Individual logical lines are capped at [MAX_SINGLE_LINE_CHARS] UTF-16 chars
+     * - Total snapshot text is symmetrically budgeted around the focused line to [MAX_SNAPSHOT_CHARS]
+     * - Total styled spans are budgeted to [MAX_SNAPSHOT_RUNS] so Compose never overflows its
+     *   18-bit Constraints height ceiling (`262,142 px`) or exhausts memory.
      */
     fun extractLogicalSnapshot(
         centerVirtualRow: Int,
         centerCol: Int = -1,
-        radiusRows: Int = 110,
+        radiusRows: Int = 90,
+        maxChars: Int = MAX_SNAPSHOT_CHARS,
+        maxRuns: Int = MAX_SNAPSHOT_RUNS,
     ): VtLogicalTextSnapshot = synchronized(lock) {
         val sbSize = if (usingAlt) 0 else sbCount
         val total = sbSize + rows
@@ -254,31 +407,148 @@ class VtEmulator(
         } else {
             null
         }
-        var start = (clampedCenter - radiusRows).coerceAtLeast(0)
-        var end = (clampedCenter + radiusRows).coerceAtMost(total - 1)
+        val safeRadius = radiusRows.coerceIn(10, 160)
+        var start = (clampedCenter - safeRadius).coerceAtLeast(0)
+        var end = (clampedCenter + safeRadius).coerceAtMost(total - 1)
+        var wasTruncated = start > 0 || end < total - 1
 
-        // Expand slightly across wrapped boundaries so we never slice a soft-wrapped logical line in half
-        while (start > 0 && rowAtVirtual(start - 1, sbSize).wrapped) start--
-        while (end < total - 1 && rowAtVirtual(end, sbSize).wrapped) end++
+        // Expand slightly across wrapped boundaries, strictly bounded so a 10,000-row continuous
+        // wrapped blob can NEVER pull the entire scrollback ring into a single Compose Text!
+        var extraUp = 0
+        while (start > 0 && extraUp < MAX_WRAP_EXPAND_ROWS && rowAtVirtual(start - 1, sbSize).wrapped) {
+            start--
+            extraUp++
+        }
+        if (start > 0 && rowAtVirtual(start - 1, sbSize).wrapped) wasTruncated = true
 
-        val allLines = unwrapRowRange(start, end, collectRuns = true)
+        var extraDown = 0
+        while (end < total - 1 && extraDown < MAX_WRAP_EXPAND_ROWS && rowAtVirtual(end, sbSize).wrapped) {
+            end++
+            extraDown++
+        }
+        if (end < total - 1 && rowAtVirtual(end, sbSize).wrapped) wasTruncated = true
+
+        val rawLines = unwrapRowRange(start, end, collectRuns = true)
+        val allLines = ArrayList<VtLogicalLine>(rawLines.size)
+        for (line in rawLines) {
+            if (line.text.length > MAX_SINGLE_LINE_CHARS) {
+                wasTruncated = true
+                var cut = MAX_SINGLE_LINE_CHARS - 1
+                if (cut > 0 && Character.isHighSurrogate(line.text[cut - 1])) cut--
+                val truncatedText = line.text.substring(0, cut) + "…"
+                allLines.add(
+                    line.copy(
+                        text = truncatedText,
+                        runs = trimRunsToLength(line.runs, cut),
+                    ),
+                )
+            } else {
+                allLines.add(line)
+            }
+        }
+
         // Trim trailing blank rows after the last non-blank line while keeping focused line intact
         var lastUseful = allLines.indexOfLast { it.text.isNotEmpty() }
         val focusRawIdx = allLines.indexOfFirst { clampedCenter in it.startVirtualRow..it.endVirtualRow }
         if (focusRawIdx > lastUseful) lastUseful = focusRawIdx
         val trimmed = if (lastUseful >= 0) allLines.subList(0, lastUseful + 1) else emptyList()
-        val focusedIdx = if (focusRawIdx in trimmed.indices) focusRawIdx else trimmed.lastIndex
+        val rawFocusedIdx = if (focusRawIdx in trimmed.indices) focusRawIdx else trimmed.lastIndex
 
-        val visibleText = unwrapRowRange(sbSize, total - 1, collectRuns = false)
+        // Symmetrically budget lines outward from the focused row so total chars stay safely below maxChars
+        val charBudget = maxChars.coerceAtLeast(2_048)
+        val budgeted: List<VtLogicalLine>
+        val focusedIdx: Int
+        if (trimmed.isEmpty()) {
+            budgeted = emptyList()
+            focusedIdx = -1
+        } else {
+            val anchor = rawFocusedIdx.coerceIn(0, trimmed.lastIndex)
+            var lo = anchor
+            var hi = anchor
+            var usedChars = trimmed[anchor].text.length
+            var stepUp = true
+            while (lo > 0 || hi < trimmed.lastIndex) {
+                val canUp = lo > 0 && usedChars + trimmed[lo - 1].text.length + 1 <= charBudget
+                val canDown = hi < trimmed.lastIndex && usedChars + trimmed[hi + 1].text.length + 1 <= charBudget
+                if (!canUp && !canDown) {
+                    wasTruncated = true
+                    break
+                }
+                if (stepUp && canUp) {
+                    lo--
+                    usedChars += trimmed[lo].text.length + 1
+                } else if (!stepUp && canDown) {
+                    hi++
+                    usedChars += trimmed[hi].text.length + 1
+                } else if (canUp) {
+                    lo--
+                    usedChars += trimmed[lo].text.length + 1
+                } else {
+                    hi++
+                    usedChars += trimmed[hi].text.length + 1
+                }
+                stepUp = !stepUp
+            }
+            val sliced = trimmed.subList(lo, hi + 1)
+            focusedIdx = anchor - lo
+            budgeted = applyRunBudget(sliced, focusedIdx, maxRuns.coerceAtLeast(200))
+        }
+
+        val rawVisible = unwrapRowRange(sbSize, total - 1, collectRuns = false)
             .joinToString("\n") { it.text }
             .trimEnd()
+        val visibleText = if (rawVisible.length > MAX_VISIBLE_SCREEN_CHARS) {
+            rawVisible.take(MAX_VISIBLE_SCREEN_CHARS)
+        } else {
+            rawVisible
+        }
 
         VtLogicalTextSnapshot(
-            lines = trimmed,
+            lines = budgeted,
             focusedLineIndex = focusedIdx,
             visibleScreenText = visibleText,
             focusedHyperlinkUri = focusedHyperlinkUri,
+            wasTruncated = wasTruncated,
         )
+    }
+
+    private fun applyRunBudget(
+        lines: List<VtLogicalLine>,
+        focusedIdx: Int,
+        maxRuns: Int,
+    ): List<VtLogicalLine> {
+        var totalRuns = 0
+        for (l in lines) totalRuns += l.runs.size
+        if (totalRuns <= maxRuns) return lines
+
+        // Keep full ANSI styling closest to the user's long-pressed line; degrade distant noisy lines
+        // while still preserving OSC 8 hyperlink spans everywhere.
+        val keepFull = BooleanArray(lines.size)
+        var used = 0
+        val order = ArrayList<Int>(lines.size)
+        val anchor = focusedIdx.coerceIn(0, (lines.size - 1).coerceAtLeast(0))
+        order.add(anchor)
+        var d = 1
+        while (anchor - d >= 0 || anchor + d < lines.size) {
+            if (anchor + d < lines.size) order.add(anchor + d)
+            if (anchor - d >= 0) order.add(anchor - d)
+            d++
+        }
+        for (idx in order) {
+            val count = lines[idx].runs.size
+            if (used + count <= maxRuns) {
+                keepFull[idx] = true
+                used += count
+            }
+        }
+        return lines.mapIndexed { idx, line ->
+            if (keepFull[idx] || line.runs.isEmpty()) {
+                line
+            } else {
+                val linkRuns = line.runs.filter { !it.hyperlinkUri.isNullOrBlank() }
+                line.copy(runs = linkRuns)
+            }
+        }
     }
 
     private fun rowAtVirtual(virtualRow: Int, sbSize: Int): VtRow {
@@ -997,7 +1267,13 @@ class VtEmulator(
         return s.split(';').map { it.toIntOrNull() ?: 0 }
     }
 
-    private companion object {
+    companion object {
+        const val DEFAULT_MAX_SCROLLBACK = 12_000
+        const val MAX_WRAP_EXPAND_ROWS = 24
+        const val MAX_SINGLE_LINE_CHARS = 6_000
+        const val MAX_SNAPSHOT_CHARS = 20_000
+        const val MAX_SNAPSHOT_RUNS = 2_000
+        const val MAX_VISIBLE_SCREEN_CHARS = 24_000
         const val STYLE_ATTR_MASK = CellAttr.BOLD or CellAttr.DIM or CellAttr.ITALIC or
             CellAttr.UNDERLINE or CellAttr.INVERSE or CellAttr.STRIKE
         const val MAX_HYPERLINKS = 4096

@@ -300,6 +300,7 @@ fun AnywhereApp(repository: AnywhereRepository) {
                             onResize = { cols, rows -> repository.resizeActiveTerminal(cols, rows) },
                             onSetFitMode = { fit, cols, rows -> repository.setFitPhoneMode(fit, cols, rows) },
                             onFontSpChange = { sp -> repository.setTerminalFontSp(sp) },
+                            onLoadMoreHistory = { repository.loadMoreTerminalHistory() },
                             onInterrupt = { repository.interruptActiveTerminal() },
                             onKill = { repository.killTerminal(termToRender.globalKey) },
                             onShowToast = { msg -> repository.showToast(msg) },

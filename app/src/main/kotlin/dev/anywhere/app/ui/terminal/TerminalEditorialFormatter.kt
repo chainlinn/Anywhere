@@ -349,8 +349,12 @@ object TerminalEditorialFormatter {
         while (blocks.firstOrNull() is EditorialBlock.Divider) blocks.removeAt(0)
         while (blocks.lastOrNull() is EditorialBlock.Divider) blocks.removeAt(blocks.lastIndex)
 
-        val focusedBlockIdx = findFocusedBlockIndex(blocks, focusedLineIdx)
-        val focusedBlock = blocks.getOrNull(focusedBlockIdx)
+        // Split oversized CodeBlock / Prose blocks into safe visual chunks so no single Text or
+        // rounded card can ever strain Android StaticLayout or Compose's 262,142px Constraints cap.
+        val safeBlocks = splitOversizedBlocks(blocks)
+
+        val focusedBlockIdx = findFocusedBlockIndex(safeBlocks, focusedLineIdx)
+        val focusedBlock = safeBlocks.getOrNull(focusedBlockIdx)
         val focusedParagraphText = focusedBlock?.copyableText?.takeIf { it.isNotBlank() } ?: focusedLineClean
 
         val detectedLinks = collectPrioritizedLinks(
@@ -364,7 +368,7 @@ object TerminalEditorialFormatter {
             ?: TerminalCopyExtractor.extractFirstPath(focusedParagraphText)
 
         return EditorialDocument(
-            blocks = blocks,
+            blocks = safeBlocks,
             focusedBlockIndex = focusedBlockIdx,
             focusedParagraphText = focusedParagraphText,
             focusedLineText = focusedLineClean,
@@ -372,6 +376,121 @@ object TerminalEditorialFormatter {
             focusedPath = focusedPath?.takeIf { it != focusedLineClean && it != focusedParagraphText },
             visibleScreenText = snapshot.visibleScreenText,
         )
+    }
+
+    private const val MAX_BLOCK_CHARS = 3_600
+    private const val MAX_CODE_BLOCK_LINES = 50
+
+    private fun splitOversizedBlocks(blocks: List<EditorialBlock>): List<EditorialBlock> {
+        val out = ArrayList<EditorialBlock>(blocks.size)
+        for (block in blocks) {
+            when (block) {
+                is EditorialBlock.CodeBlock -> {
+                    val lineBreaks = block.text.count { it == '\n' }
+                    if (block.text.length <= MAX_BLOCK_CHARS && lineBreaks < MAX_CODE_BLOCK_LINES) {
+                        out.add(block)
+                    } else {
+                        splitStyledTextIntoChunks(
+                            text = block.text,
+                            runs = block.runs,
+                            maxChars = MAX_BLOCK_CHARS,
+                            maxLines = MAX_CODE_BLOCK_LINES,
+                        ).forEachIndexed { idx, (chunkText, chunkRuns) ->
+                            out.add(
+                                block.copy(
+                                    text = chunkText,
+                                    runs = chunkRuns,
+                                    languageHint = if (idx == 0) block.languageHint else null,
+                                ),
+                            )
+                        }
+                    }
+                }
+                is EditorialBlock.Prose -> {
+                    if (block.text.length <= MAX_BLOCK_CHARS) {
+                        out.add(block)
+                    } else {
+                        splitStyledTextIntoChunks(
+                            text = block.text,
+                            runs = block.runs,
+                            maxChars = MAX_BLOCK_CHARS,
+                            maxLines = Int.MAX_VALUE,
+                        ).forEachIndexed { idx, (chunkText, chunkRuns) ->
+                            out.add(
+                                block.copy(
+                                    text = chunkText,
+                                    runs = chunkRuns,
+                                    isHeading = idx == 0 && block.isHeading,
+                                    isBullet = idx == 0 && block.isBullet,
+                                ),
+                            )
+                        }
+                    }
+                }
+                else -> out.add(block)
+            }
+        }
+        return out
+    }
+
+    private fun splitStyledTextIntoChunks(
+        text: String,
+        runs: List<VtStyledRun>,
+        maxChars: Int,
+        maxLines: Int,
+    ): List<Pair<String, List<VtStyledRun>>> {
+        if (text.isEmpty()) return emptyList()
+        val out = ArrayList<Pair<String, List<VtStyledRun>>>()
+        var pos = 0
+        val n = text.length
+        while (pos < n) {
+            var end = (pos + maxChars).coerceAtMost(n)
+            // Respect maxLines if splitting multiline code
+            if (maxLines < Int.MAX_VALUE) {
+                var linesSeen = 0
+                var scan = pos
+                while (scan < end) {
+                    if (text[scan] == '\n') {
+                        linesSeen++
+                        if (linesSeen >= maxLines) {
+                            end = scan
+                            break
+                        }
+                    }
+                    scan++
+                }
+            }
+            // Prefer breaking on a clean newline or whitespace boundary when not at end of string
+            if (end < n) {
+                val nl = text.lastIndexOf('\n', end - 1)
+                if (nl > pos + maxChars / 3) {
+                    end = nl
+                } else {
+                    val sp = text.lastIndexOf(' ', end - 1)
+                    if (sp > pos + maxChars / 2) end = sp
+                }
+                if (end > pos && Character.isHighSurrogate(text[end - 1])) end--
+            }
+            if (end <= pos) end = (pos + maxChars).coerceAtMost(n)
+            val sliceText = text.substring(pos, end)
+            val sliceRuns = if (runs.isEmpty()) {
+                emptyList()
+            } else {
+                val shifted = ArrayList<VtStyledRun>()
+                for (r in runs) {
+                    if (r.endChar <= pos) continue
+                    if (r.startChar >= end) break
+                    val rs = r.startChar.coerceAtLeast(pos) - pos
+                    val re = r.endChar.coerceAtMost(end) - pos
+                    if (re > rs) shifted.add(r.copy(startChar = rs, endChar = re))
+                }
+                shifted
+            }
+            out.add(sliceText to sliceRuns)
+            pos = end
+            if (pos < n && text[pos] == '\n') pos++
+        }
+        return out
     }
 
     private fun findFocusedBlockIndex(blocks: List<EditorialBlock>, focusedLineIdx: Int): Int {

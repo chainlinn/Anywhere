@@ -128,6 +128,9 @@ data class ActiveTerminalUi(
     val isConnecting: Boolean,
     val fitPhoneMode: Boolean,
     val errorMessage: String? = null,
+    val loadedHistoryLines: Int = 1_200,
+    val canLoadMoreHistory: Boolean = true,
+    val isSyncingReplay: Boolean = false,
 )
 
 @Immutable

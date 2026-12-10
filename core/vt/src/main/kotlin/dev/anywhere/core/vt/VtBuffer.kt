@@ -166,6 +166,7 @@ data class VtLogicalTextSnapshot(
     val focusedLineIndex: Int,
     val visibleScreenText: String,
     val focusedHyperlinkUri: String? = null,
+    val wasTruncated: Boolean = false,
 )
 
 /**

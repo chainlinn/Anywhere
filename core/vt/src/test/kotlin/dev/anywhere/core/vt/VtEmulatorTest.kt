@@ -176,4 +176,81 @@ class VtEmulatorTest {
         vt.feed("\u001B]2;终端·对照审查\u0007hello".toByteArray(StandardCharsets.UTF_8))
         assertEquals("终端·对照审查", vt.snapshot().title)
     }
+
+    @Test
+    fun extractLogicalSnapshotBoundsRunawayWrappedBlobAndPreservesFocus() {
+        val vt = VtEmulator(initialCols = 80, initialRows = 24)
+        // Feed a massive 600-row continuous wrapped blob with ZERO newlines (48,000 chars!)
+        val hugeBlob = "A".repeat(48_000) + "\r\nTARGET_FOCUS_LINE_OK\r\n" + "B".repeat(32_000)
+        vt.feed(hugeBlob.toByteArray(StandardCharsets.UTF_8))
+
+        val (_, rows, sb) = vt.metrics()
+        val total = sb + rows
+        val snap = vt.extractLogicalSnapshot(centerVirtualRow = total / 2)
+
+        assertTrue("Expected truncation flag on huge wrapped dump", snap.wasTruncated)
+        assertTrue("Expected non-empty snapshot", snap.lines.isNotEmpty())
+        assertTrue("Expected valid focus index", snap.focusedLineIndex in snap.lines.indices)
+        val totalChars = snap.lines.sumOf { it.text.length }
+        assertTrue("Total chars $totalChars exceeded budget", totalChars <= VtEmulator.MAX_SNAPSHOT_CHARS)
+        assertTrue(
+            "Single line exceeded max cap",
+            snap.lines.all { it.text.length <= VtEmulator.MAX_SINGLE_LINE_CHARS },
+        )
+    }
+
+    @Test
+    fun extractLogicalSnapshotAppliesRunBudgetForPerCharAnsiNoise() {
+        val vt = VtEmulator(initialCols = 80, initialRows = 24)
+        val sb = StringBuilder()
+        for (row in 0 until 120) {
+            if (row == 60) {
+                sb.append("\u001B]8;;https://example.com/focus\u0007重点链接\u001B]8;;\u0007 ")
+            }
+            for (c in 0 until 40) {
+                val r = (c * 5) % 255
+                sb.append("\u001B[38;2;$r;180;220mX")
+            }
+            sb.append("\u001B[0m\r\n")
+        }
+        vt.feed(sb.toString().toByteArray(StandardCharsets.UTF_8))
+
+        val (_, rows, sbCount) = vt.metrics()
+        val snap = vt.extractLogicalSnapshot(centerVirtualRow = (sbCount + rows) / 2)
+        val totalRuns = snap.lines.sumOf { it.runs.size }
+        assertTrue("Expected total runs $totalRuns <= ${VtEmulator.MAX_SNAPSHOT_RUNS}", totalRuns <= VtEmulator.MAX_SNAPSHOT_RUNS)
+        val focusedRuns = snap.lines[snap.focusedLineIndex].runs
+        assertTrue("Focused line should retain its ANSI runs", focusedRuns.isNotEmpty())
+        assertTrue(
+            "OSC 8 hyperlink must be preserved under run budget",
+            snap.lines.any { l -> l.runs.any { it.hyperlinkUri == "https://example.com/focus" } },
+        )
+    }
+
+    @Test
+    fun adoptFromAtomicallyReplacesScreenScrollbackHyperlinksAndUtf8State() {
+        val live = VtEmulator(initialCols = 40, initialRows = 6)
+        live.feed("OLD_STALE_CONTENT_1\r\nOLD_STALE_CONTENT_2\r\n".toByteArray(StandardCharsets.UTF_8))
+
+        val staging = VtEmulator(initialCols = 40, initialRows = 6)
+        val prefix = (1..20).joinToString("\r\n") { "fresh-$it" } +
+            "\r\n\u001B]8;;https://anywhere.dev\u0007link\u001B]8;;\u0007 "
+        staging.feed(prefix.toByteArray(StandardCharsets.UTF_8))
+        // Split a 3-byte UTF-8 Chinese character ("中" = E4 B8 AD) right across the staging -> live handoff!
+        val zhong = "中".toByteArray(StandardCharsets.UTF_8)
+        staging.feed(byteArrayOf(zhong[0], zhong[1]))
+
+        live.adoptFrom(staging)
+        live.feed(byteArrayOf(zhong[2]))
+
+        val visible = live.dumpVisibleText()
+        assertTrue("Old stale screen should be completely replaced", !visible.contains("OLD_STALE_CONTENT"))
+        assertTrue("Expected scrollback transferred cleanly", live.metrics().third >= 14)
+        assertTrue("Expected split UTF-8 char preserved across handoff, got:\n$visible", visible.contains("link 中"))
+        val snap = live.extractLogicalSnapshot(centerVirtualRow = live.metrics().third + 5)
+        assertTrue(
+            "Expected OSC 8 hyperlink table transferred cleanly",
+            snap.lines.any { l -> l.runs.any { it.hyperlinkUri == "https://anywhere.dev" } },
+        )
+    }
 }
