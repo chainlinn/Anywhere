@@ -1,9 +1,8 @@
 package dev.anywhere.app.ui
 
 import androidx.activity.compose.BackHandler
-import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.Crossfade
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -12,7 +11,6 @@ import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.slideOutVertically
-import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -30,6 +28,7 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -41,10 +40,16 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.zIndex
+import dev.anywhere.app.data.ActiveTerminalUi
 import dev.anywhere.app.data.AnywhereRepository
 import dev.anywhere.app.data.HostConnectionPhase
 import dev.anywhere.app.data.PendingHostKeyPrompt
@@ -61,6 +66,7 @@ import dev.anywhere.app.ui.terminal.TerminalScreen
 import dev.anywhere.app.ui.theme.AnywhereTheme
 import dev.anywhere.app.ui.theme.LocalAnywhereColors
 import dev.anywhere.core.ssh.IpHostConfig
+import kotlinx.coroutines.delay
 
 private enum class BottomTab {
     DISPATCH,
@@ -80,17 +86,43 @@ fun AnywhereApp(repository: AnywhereRepository) {
     var activeHostKeyPrompt by remember { mutableStateOf<PendingHostKeyPrompt?>(null) }
 
     val density = LocalDensity.current
+    val focusManager = LocalFocusManager.current
     val imeVisible = WindowInsets.ime.getBottom(density) > WindowInsets.navigationBars.getBottom(density)
 
     // Hoisted scroll states preserve exact scroll position across tab switches with zero jank
     val dispatchListState = rememberLazyListState()
     val spacesListState = rememberLazyListState()
+    var spacesVisited by remember { mutableStateOf(false) }
+    if (currentTab == BottomTab.SPACES) {
+        spacesVisited = true
+    }
 
     // Surface first pending TOFU prompt automatically when connecting a new IP
     val autoHostKeyPrompt = remember(state.hosts) {
         state.hosts.firstNotNullOfOrNull { it.pendingHostKey }
     }
     val displayedHostKeyPrompt = activeHostKeyPrompt ?: autoHostKeyPrompt
+
+    val activeTerminal = state.activeTerminal
+    // Clear IME/input focus cleanly whenever changing tabs or entering/leaving a live terminal
+    LaunchedEffect(currentTab, activeTerminal != null) {
+        focusManager.clearFocus()
+    }
+
+    // Freeze last non-null terminal snapshot only for the duration of the exit slide-out animation,
+    // then release it so the closed VtEmulator can be GC'd cleanly without ever touching SpacesScreen!
+    var cachedTerminal by remember { mutableStateOf<ActiveTerminalUi?>(null) }
+    if (activeTerminal != null) {
+        cachedTerminal = activeTerminal
+    }
+    LaunchedEffect(activeTerminal == null) {
+        if (activeTerminal == null && cachedTerminal != null) {
+            delay(280L)
+            if (state.activeTerminal == null) {
+                cachedTerminal = null
+            }
+        }
+    }
 
     AnywhereTheme(darkTheme = state.darkTheme) {
         val c = LocalAnywhereColors.current
@@ -100,144 +132,178 @@ fun AnywhereApp(repository: AnywhereRepository) {
                 .fillMaxSize()
                 .background(c.chrome),
         ) {
-            val activeTerminal = state.activeTerminal
+            // Layer 1 (Persistent Base Shell): ALWAYS stays mounted underneath TerminalScreen!
+            // Zero LazyColumn remount, zero LazyListState double-binding, 0ms instant return from terminal.
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(c.background)
+                    .statusBarsPadding(),
+            ) {
+                val dispatchAlpha by animateFloatAsState(
+                    targetValue = if (currentTab == BottomTab.DISPATCH) 1f else 0f,
+                    animationSpec = tween(durationMillis = 140),
+                    label = "tab-dispatch-alpha",
+                )
+                val spacesAlpha by animateFloatAsState(
+                    targetValue = if (currentTab == BottomTab.SPACES) 1f else 0f,
+                    animationSpec = tween(durationMillis = 140),
+                    label = "tab-spaces-alpha",
+                )
 
+                // Tab 0: 此刻 (Central Dispatch) — stays alive with zero teardown on tab switch
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .zIndex(if (currentTab == BottomTab.DISPATCH) 1f else 0f)
+                        .graphicsLayer { alpha = dispatchAlpha }
+                        .background(c.background)
+                        .consumeBackgroundTouches(),
+                ) {
+                    DispatchScreen(
+                        state = state,
+                        listState = dispatchListState,
+                        showFloatingDockClearance = !imeVisible,
+                        onOpenTerminal = { key -> repository.openTerminal(key) },
+                        onSelectDispatchTarget = { key -> repository.selectDispatchTarget(key) },
+                        onReplyTo = { msg -> repository.setReplyQuote(msg) },
+                        onSendReply = { target, body -> repository.sendDispatchReply(target, body) },
+                        onToggleResolved = { id -> repository.toggleMessageResolved(id) },
+                        onResolveTerminalPending = { key -> repository.resolveTerminalPending(key) },
+                        onTogglePinTerminal = { key -> repository.togglePinTerminal(key) },
+                        onPromoteFyi = { id -> repository.promoteFyiToAction(id) },
+                        onToggleScreen = { id -> repository.toggleScreenPreview(id) },
+                        onClearMessages = { repository.clearMessages() },
+                        onEnsureSummaries = { repository.ensureRadarSummaries(force = false) },
+                        onRefreshSummaries = { repository.refreshAllSummaries() },
+                        onOpenAddHost = {
+                            hostEditorTarget = null
+                            showHostEditor = true
+                        },
+                    )
+                }
+
+                // Tab 1: 节点 (Spaces) — lazy-mounted on first visit, then kept alive forever (zero blank flash)
+                if (spacesVisited) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .zIndex(if (currentTab == BottomTab.SPACES) 1f else 0f)
+                            .graphicsLayer { alpha = spacesAlpha }
+                            .background(c.background)
+                            .consumeBackgroundTouches(),
+                    ) {
+                        SpacesScreen(
+                            state = state,
+                            listState = spacesListState,
+                            onAddHost = {
+                                hostEditorTarget = null
+                                showHostEditor = true
+                            },
+                            onEditHost = { cfg ->
+                                hostEditorTarget = cfg
+                                showHostEditor = true
+                            },
+                            onDeleteHost = { id -> repository.deleteHost(id) },
+                            onReconnectHost = { id -> repository.reconnectHost(id) },
+                            onOpenHostKeyPrompt = { prompt -> activeHostKeyPrompt = prompt },
+                            onOpenTerminal = { key -> repository.openTerminal(key) },
+                            onSpawnShell = { hostId, machine, cwd -> repository.spawnShellOnHost(hostId, machine, cwd) },
+                            onReplyToTerminal = { term ->
+                                repository.setReplyQuote(null)
+                                repository.selectDispatchTarget(term.globalKey)
+                                currentTab = BottomTab.DISPATCH
+                            },
+                            onTogglePinTerminal = { key -> repository.togglePinTerminal(key) },
+                            onResolveTerminalPending = { key -> repository.resolveTerminalPending(key) },
+                            onInterruptTerminal = { key -> repository.interruptTerminal(key) },
+                            onKillTerminal = { key -> repository.killTerminal(key) },
+                            onSetMachineKind = { nodeId, kind -> repository.setMachineKindOverride(nodeId, kind) },
+                            onToggleMachinePinned = { nodeId -> repository.toggleMachinePinned(nodeId) },
+                            onToggleMachineArchived = { nodeId -> repository.toggleMachineArchived(nodeId) },
+                            onResetMachineProfile = { nodeId -> repository.resetMachineProfile(nodeId) },
+                            onToggleMachineExpanded = { nodeId -> repository.toggleMachineExpanded(nodeId) },
+                            onToggleSpaceExpanded = { spaceId, exp -> repository.toggleSpaceExpanded(spaceId, exp) },
+                            onProbeMachineRtt = { hostId, machine -> repository.probeMachineRtt(hostId, machine) },
+                            onToggleTheme = { repository.toggleTheme() },
+                            onOpenDeviceKey = { showDeviceKeyDialog = true },
+                            onSelectSummaryModel = { key -> repository.selectSummaryModel(key) },
+                            onRescanSummaryModels = { repository.rescanSummaryModels(showToast = true) },
+                            onRefreshAllSummaries = { repository.refreshAllSummaries() },
+                            onCheckUpdate = { repository.openUpdateDialog() },
+                            onShowToast = { msg -> repository.showToast(msg) },
+                        )
+                    }
+                }
+
+                // Apple iOS 26 Liquid Glass Floating Dock (smoothly yields when IME rises)
+                AnimatedVisibility(
+                    visible = !imeVisible,
+                    enter = fadeIn() + slideInVertically { it / 2 },
+                    exit = fadeOut() + slideOutVertically { it / 2 },
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .zIndex(2f),
+                ) {
+                    LiquidGlassDock(
+                        selectedIndex = if (currentTab == BottomTab.DISPATCH) 0 else 1,
+                        pendingCount = state.unifiedPendingCount,
+                        hasUrgentPending = state.blockedCount > 0,
+                        hasOnlineHost = state.onlineHostCount > 0,
+                        showBottomScrim = currentTab == BottomTab.SPACES,
+                        onSelectIndex = { idx ->
+                            currentTab = if (idx == 0) BottomTab.DISPATCH else BottomTab.SPACES
+                        },
+                        onActionClick = {
+                            val hasOnlineHost = state.hosts.any { it.phase == HostConnectionPhase.CONNECTED }
+                            if (hasOnlineHost) {
+                                showQuickCreate = true
+                            } else {
+                                hostEditorTarget = null
+                                showHostEditor = true
+                            }
+                        },
+                    )
+                }
+            }
+
+            // Layer 2 (Top Overlay): Interactive 120Hz Terminal Screen slides cleanly over persistent shell
             BackHandler(enabled = activeTerminal != null) {
                 repository.detachActiveTerminal()
             }
 
-            AnimatedContent(
-                targetState = activeTerminal != null,
-                transitionSpec = {
-                    if (targetState) {
-                        (slideInHorizontally { it / 3 } + fadeIn()) togetherWith fadeOut()
-                    } else {
-                        fadeIn() togetherWith (slideOutHorizontally { it / 3 } + fadeOut())
-                    }
-                },
-                label = "terminal-route",
-            ) { inTerminal ->
-                if (inTerminal && activeTerminal != null) {
-                    TerminalScreen(
-                        terminal = activeTerminal,
-                        frameTickState = frameTickState,
-                        darkTheme = state.darkTheme,
-                        fontSp = state.terminalFontSp,
-                        onBack = { repository.detachActiveTerminal() },
-                        onSendText = { txt, ctrl -> repository.sendTerminalText(txt, ctrl) },
-                        onSendSpecialKey = { key -> repository.sendTerminalSpecialKey(key) },
-                        onSendMouseWheel = { up, col, row -> repository.sendTerminalMouseWheel(up, col, row) },
-                        onResize = { cols, rows -> repository.resizeActiveTerminal(cols, rows) },
-                        onSetFitMode = { fit, cols, rows -> repository.setFitPhoneMode(fit, cols, rows) },
-                        onFontSpChange = { sp -> repository.setTerminalFontSp(sp) },
-                        onInterrupt = { repository.interruptActiveTerminal() },
-                        onKill = { repository.killTerminal(activeTerminal.globalKey) },
-                        onShowToast = { msg -> repository.showToast(msg) },
-                    )
-                } else {
+            AnimatedVisibility(
+                visible = activeTerminal != null,
+                enter = slideInHorizontally(tween(210)) { it / 3 } + fadeIn(tween(170)),
+                exit = slideOutHorizontally(tween(200)) { it / 3 } + fadeOut(tween(160)),
+                modifier = Modifier
+                    .fillMaxSize()
+                    .zIndex(3f),
+            ) {
+                val termToRender = activeTerminal ?: cachedTerminal
+                if (termToRender != null) {
                     Box(
                         modifier = Modifier
                             .fillMaxSize()
                             .background(c.background)
-                            .statusBarsPadding(),
+                            .consumeBackgroundTouches(),
                     ) {
-                        Crossfade(
-                            targetState = currentTab,
-                            animationSpec = tween(durationMillis = 160),
-                            label = "tab-crossfade",
-                        ) { tab ->
-                            when (tab) {
-                                BottomTab.DISPATCH -> DispatchScreen(
-                                    state = state,
-                                    listState = dispatchListState,
-                                    showFloatingDockClearance = !imeVisible,
-                                    onOpenTerminal = { key -> repository.openTerminal(key) },
-                                    onSelectDispatchTarget = { key -> repository.selectDispatchTarget(key) },
-                                    onReplyTo = { msg -> repository.setReplyQuote(msg) },
-                                    onSendReply = { target, body -> repository.sendDispatchReply(target, body) },
-                                    onToggleResolved = { id -> repository.toggleMessageResolved(id) },
-                                    onResolveTerminalPending = { key -> repository.resolveTerminalPending(key) },
-                                    onTogglePinTerminal = { key -> repository.togglePinTerminal(key) },
-                                    onPromoteFyi = { id -> repository.promoteFyiToAction(id) },
-                                    onToggleScreen = { id -> repository.toggleScreenPreview(id) },
-                                    onClearMessages = { repository.clearMessages() },
-                                    onEnsureSummaries = { repository.ensureRadarSummaries(force = false) },
-                                    onRefreshSummaries = { repository.refreshAllSummaries() },
-                                    onOpenAddHost = {
-                                        hostEditorTarget = null
-                                        showHostEditor = true
-                                    },
-                                )
-                                BottomTab.SPACES -> SpacesScreen(
-                                    state = state,
-                                    listState = spacesListState,
-                                    onAddHost = {
-                                        hostEditorTarget = null
-                                        showHostEditor = true
-                                    },
-                                    onEditHost = { cfg ->
-                                        hostEditorTarget = cfg
-                                        showHostEditor = true
-                                    },
-                                    onDeleteHost = { id -> repository.deleteHost(id) },
-                                    onReconnectHost = { id -> repository.reconnectHost(id) },
-                                    onOpenHostKeyPrompt = { prompt -> activeHostKeyPrompt = prompt },
-                                    onOpenTerminal = { key -> repository.openTerminal(key) },
-                                    onSpawnShell = { hostId, machine, cwd -> repository.spawnShellOnHost(hostId, machine, cwd) },
-                                    onReplyToTerminal = { term ->
-                                        repository.setReplyQuote(null)
-                                        repository.selectDispatchTarget(term.globalKey)
-                                        currentTab = BottomTab.DISPATCH
-                                    },
-                                    onTogglePinTerminal = { key -> repository.togglePinTerminal(key) },
-                                    onResolveTerminalPending = { key -> repository.resolveTerminalPending(key) },
-                                    onInterruptTerminal = { key -> repository.interruptTerminal(key) },
-                                    onKillTerminal = { key -> repository.killTerminal(key) },
-                                    onSetMachineKind = { nodeId, kind -> repository.setMachineKindOverride(nodeId, kind) },
-                                    onToggleMachinePinned = { nodeId -> repository.toggleMachinePinned(nodeId) },
-                                    onToggleMachineArchived = { nodeId -> repository.toggleMachineArchived(nodeId) },
-                                    onResetMachineProfile = { nodeId -> repository.resetMachineProfile(nodeId) },
-                                    onToggleMachineExpanded = { nodeId -> repository.toggleMachineExpanded(nodeId) },
-                                    onToggleSpaceExpanded = { spaceId, exp -> repository.toggleSpaceExpanded(spaceId, exp) },
-                                    onProbeMachineRtt = { hostId, machine -> repository.probeMachineRtt(hostId, machine) },
-                                    onToggleTheme = { repository.toggleTheme() },
-                                    onOpenDeviceKey = { showDeviceKeyDialog = true },
-                                    onSelectSummaryModel = { key -> repository.selectSummaryModel(key) },
-                                    onRescanSummaryModels = { repository.rescanSummaryModels(showToast = true) },
-                                    onRefreshAllSummaries = { repository.refreshAllSummaries() },
-                                    onCheckUpdate = { repository.openUpdateDialog() },
-                                    onShowToast = { msg -> repository.showToast(msg) },
-                                )
-                            }
-                        }
-
-                        // Apple iOS 26 Liquid Glass Floating Dock (smoothly yields when IME rises)
-                        AnimatedVisibility(
-                            visible = !imeVisible,
-                            enter = fadeIn() + slideInVertically { it / 2 },
-                            exit = fadeOut() + slideOutVertically { it / 2 },
-                            modifier = Modifier.align(Alignment.BottomCenter),
-                        ) {
-                            LiquidGlassDock(
-                                selectedIndex = if (currentTab == BottomTab.DISPATCH) 0 else 1,
-                                pendingCount = state.unifiedPendingCount,
-                                hasUrgentPending = state.blockedCount > 0,
-                                hasOnlineHost = state.onlineHostCount > 0,
-                                showBottomScrim = currentTab == BottomTab.SPACES,
-                                onSelectIndex = { idx ->
-                                    currentTab = if (idx == 0) BottomTab.DISPATCH else BottomTab.SPACES
-                                },
-                                onActionClick = {
-                                    val hasOnlineHost = state.hosts.any { it.phase == HostConnectionPhase.CONNECTED }
-                                    if (hasOnlineHost) {
-                                        showQuickCreate = true
-                                    } else {
-                                        hostEditorTarget = null
-                                        showHostEditor = true
-                                    }
-                                },
-                            )
-                        }
+                        TerminalScreen(
+                            terminal = termToRender,
+                            frameTickState = frameTickState,
+                            darkTheme = state.darkTheme,
+                            fontSp = state.terminalFontSp,
+                            onBack = { repository.detachActiveTerminal() },
+                            onSendText = { txt, ctrl -> repository.sendTerminalText(txt, ctrl) },
+                            onSendSpecialKey = { key -> repository.sendTerminalSpecialKey(key) },
+                            onSendMouseWheel = { up, col, row -> repository.sendTerminalMouseWheel(up, col, row) },
+                            onResize = { cols, rows -> repository.resizeActiveTerminal(cols, rows) },
+                            onSetFitMode = { fit, cols, rows -> repository.setFitPhoneMode(fit, cols, rows) },
+                            onFontSpChange = { sp -> repository.setTerminalFontSp(sp) },
+                            onInterrupt = { repository.interruptActiveTerminal() },
+                            onKill = { repository.killTerminal(termToRender.globalKey) },
+                            onShowToast = { msg -> repository.showToast(msg) },
+                        )
                     }
                 }
             }
@@ -265,6 +331,7 @@ fun AnywhereApp(repository: AnywhereRepository) {
                 exit = fadeOut(tween(140)) + slideOutVertically(tween(140)) { -it / 2 },
                 modifier = Modifier
                     .align(Alignment.TopCenter)
+                    .zIndex(5f)
                     .statusBarsPadding()
                     .padding(top = 54.dp, start = 20.dp, end = 20.dp),
             ) {
@@ -297,6 +364,7 @@ fun AnywhereApp(repository: AnywhereRepository) {
                 onDismiss = { repository.dismissUpdateBanner() },
                 modifier = Modifier
                     .align(Alignment.TopCenter)
+                    .zIndex(4f)
                     .statusBarsPadding()
                     .padding(top = 54.dp, start = 20.dp, end = 20.dp),
             )
@@ -358,6 +426,19 @@ fun AnywhereApp(repository: AnywhereRepository) {
                     },
                 )
             }
+        }
+    }
+}
+
+/**
+ * Absorbs leftover unconsumed pointer events in the Final pass so touches on background whitespace
+ * of an active layer (or overlay TerminalScreen) never leak through to keep-alive layers below.
+ */
+private fun Modifier.consumeBackgroundTouches(): Modifier = pointerInput(Unit) {
+    awaitPointerEventScope {
+        while (true) {
+            val event = awaitPointerEvent(PointerEventPass.Final)
+            event.changes.forEach { it.consume() }
         }
     }
 }
