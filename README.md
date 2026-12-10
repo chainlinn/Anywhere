@@ -5,6 +5,7 @@
 [![Release](https://img.shields.io/github/actions/workflow/status/chainlinn/Anywhere/release.yml?label=Release&style=flat-square)](https://github.com/chainlinn/Anywhere/actions/workflows/release.yml)
 [![Android](https://img.shields.io/badge/Android-10%2B%20(API%2029)-3ddc84?style=flat-square)](https://github.com/chainlinn/Anywhere/releases/latest)
 [![Kotlin](https://img.shields.io/badge/Kotlin-Jetpack%20Compose-7f52ff?style=flat-square)](https://kotlinlang.org/)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue?style=flat-square)](LICENSE)
 
 **Anywhere** is an open-source, native **Android SSH client and mobile companion for `herdr-core` (`hc`)** (paired seamlessly with the desktop [Anytime](https://github.com/chainlinn/Anytime) Herdr workspace) that lets developers monitor, approve, and steer remote **AI coding agents** (**Claude Code**, **OpenAI Codex**, **Gemini CLI**, **Antigravity**, **Pi**, **OpenCode**, **Cursor**, and standard shells) from a phone. Unlike cloud relays or terminal wrappers, Anywhere connects directly to any reachable `IP:Port` over standard SSH (`exec` channel, no PTY) with **zero server-side plugins, zero cloud accounts, and zero modifications** to `hc` or desktop terminals.
 
@@ -115,3 +116,9 @@ No. By default, **Wide Mode (`宽屏`)** attaches non-intrusively and lets you p
 
 ### How do automatic in-app updates work?
 Anywhere checks the CDN-cached `update.json` attached to the latest GitHub Release (avoiding GitHub API rate limits), compares SemVer versions, downloads the signed APK with live progress, verifies its **SHA-256** checksum locally, and launches Android's native installer.
+
+---
+
+## License
+
+Distributed under the **MIT License** (`SPDX-License-Identifier: MIT`). See [`LICENSE`](LICENSE) for details.
