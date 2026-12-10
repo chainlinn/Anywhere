@@ -100,6 +100,8 @@ class AnywhereRepository(private val appContext: Context) {
     @Volatile
     private var systemNetworkAvailable: Boolean = true
     @Volatile
+    private var appEnteredForeground: Boolean = false
+    @Volatile
     private var lastNetworkHandle: Long = -1L
     @Volatile
     private var lastTransportMask: Int = -1
@@ -187,6 +189,8 @@ class AnywhereRepository(private val appContext: Context) {
 
     /** Called from [dev.anywhere.app.MainActivity.onResume] when user unlocks or returns to the app. */
     fun onAppForegroundResumed() {
+        val wasForeground = appEnteredForeground
+        appEnteredForeground = true
         val hasNet = querySystemNetworkOnline()
         systemNetworkAvailable = hasNet
         for (session in sessions.values) {
@@ -200,6 +204,14 @@ class AnywhereRepository(private val appContext: Context) {
         if (hasNet) {
             ensureActiveTerminalAttached()
         }
+        if (!wasForeground) {
+            rebuildSnapshot()
+        }
+    }
+
+    /** Called from [dev.anywhere.app.MainActivity.onStop] so no new FGS is started while backgrounded. */
+    fun onAppBackgrounded() {
+        appEnteredForeground = false
     }
 
     private fun registerNetworkMonitor() {
@@ -964,14 +976,20 @@ class AnywhereRepository(private val appContext: Context) {
 
         val snap = _state.value
         val liveOnline = allHosts.count { it.phase == HostConnectionPhase.CONNECTED }
+        // Only keep FGS alive for nodes that are actively reconnecting after prior connection (not cold-start unverified hosts)
         val activeReconnecting = allHosts.count { host ->
             host.config.enabled &&
                 sessions[host.config.id]?.isHardPaused() != true &&
-                (host.phase == HostConnectionPhase.CONNECTING ||
-                    host.phase == HostConnectionPhase.RECONNECTING ||
-                    host.phase == HostConnectionPhase.ERROR)
+                (host.phase == HostConnectionPhase.RECONNECTING ||
+                    (host.phase == HostConnectionPhase.ERROR && host.terminals.isNotEmpty()))
         }
-        KeepAliveService.sync(appContext, liveOnline, activeReconnecting, snap.unifiedPendingCount)
+        KeepAliveService.sync(
+            context = appContext,
+            onlineCount = liveOnline,
+            reconnectingCount = activeReconnecting,
+            pendingCount = snap.unifiedPendingCount,
+            allowStartForeground = appEnteredForeground,
+        )
     }
 
     private fun buildSpaceLookup(host: HostRuntimeSnapshot): Map<String, Triple<String, String, String>> {

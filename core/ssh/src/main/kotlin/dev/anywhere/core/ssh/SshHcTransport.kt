@@ -1,6 +1,7 @@
 package dev.anywhere.core.ssh
 
 import dev.anywhere.core.protocol.ByteTransport
+import net.schmizz.keepalive.KeepAliveProvider
 import net.schmizz.keepalive.KeepAliveRunner
 import net.schmizz.sshj.DefaultConfig
 import net.schmizz.sshj.SSHClient
@@ -116,7 +117,9 @@ class SshHcTransport private constructor(
         ): SshHcTransport {
             Ed25519KeyTools.ensureBouncyCastleProvider()
 
-            val sshConfig = DefaultConfig()
+            val sshConfig = DefaultConfig().apply {
+                keepAliveProvider = KeepAliveProvider.KEEP_ALIVE
+            }
             val ssh = SSHClient(sshConfig)
             ssh.socketFactory = lowLatencySocketFactory
             ssh.connectTimeout = CONNECT_TIMEOUT_MS

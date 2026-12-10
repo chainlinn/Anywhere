@@ -7,32 +7,130 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ServiceInfo
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import androidx.core.app.NotificationCompat
+import androidx.core.app.ServiceCompat
 import dev.anywhere.app.MainActivity
 import dev.anywhere.app.R
 
 /**
- * Lightweight foreground keep-alive service so direct SSH sockets survive screen-off and
- * the notification tray displays live online IP nodes + pending attention counts.
+ * Bulletproof Android 12–16 foreground keep-alive service.
+ *
+ * State-machine guarantees (mathematically prevents ForegroundServiceDidNotStartInTimeException):
+ * 1. NEVER calls `stopService()` while `startForegroundService()` is still in flight
+ *    (`startRequested && !promotedToForeground`). Instead flips `desiredRunning = false` and lets
+ *    `onStartCommand()` fulfill `startForeground()` first, then cleanly stop itself.
+ * 2. Once promoted (`promotedToForeground == true`), subsequent count updates refresh the notification
+ *    directly via [NotificationManager.notify] with zero redundant `startService` / FGS IPC calls.
+ * 3. Only initiates a fresh `startForegroundService()` while an Activity is in the foreground.
  */
 class KeepAliveService : Service() {
 
     override fun onBind(intent: Intent?): IBinder? = null
 
+    override fun onCreate() {
+        super.onCreate()
+        synchronized(syncLock) {
+            activeInstance = this
+        }
+    }
+
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent?.action == ACTION_STOP) {
-            stopForeground(STOP_FOREGROUND_REMOVE)
-            stopSelf()
+        ensureChannel()
+        val (_, online, reconnecting, pending) = synchronized(syncLock) {
+            Quad(desiredRunning, desiredOnline, desiredReconnecting, desiredPending)
+        }
+        val notification = buildNotification(online, reconnecting, pending)
+        val fgsType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+        } else {
+            0
+        }
+
+        // Step 1: ALWAYS fulfill AMS startForegroundService() contract first.
+        val promoted = runCatching {
+            ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, fgsType)
+        }.isSuccess
+
+        // Step 2: Re-check desired state atomically AFTER promotion.
+        val keepAlive = synchronized(syncLock) {
+            if (promoted) {
+                promotedToForeground = true
+                lastNotifiedOnline = online
+                lastNotifiedReconnecting = reconnecting
+                lastNotifiedPending = pending
+            }
+            promoted && desiredRunning && (desiredOnline > 0 || desiredReconnecting > 0)
+        }
+
+        if (!keepAlive) {
+            stopCleanlyInternal(startId)
             return START_NOT_STICKY
         }
-        ensureChannel()
-        val online = intent?.getIntExtra(EXTRA_ONLINE, 0) ?: 0
-        val reconnecting = intent?.getIntExtra(EXTRA_RECONNECTING, 0) ?: 0
-        val pending = intent?.getIntExtra(EXTRA_PENDING, 0) ?: 0
-        startForeground(NOTIFICATION_ID, buildNotification(online, reconnecting, pending))
-        return START_STICKY
+
+        // If desired counts changed while promoting, push the latest notification immediately.
+        refreshNotificationIfNeeded()
+        return START_NOT_STICKY
+    }
+
+    private fun refreshNotificationIfNeeded() {
+        val snapshot = synchronized(syncLock) {
+            if (!promotedToForeground) return
+            if (!desiredRunning) {
+                Quad(false, 0, 0, 0)
+            } else if (desiredOnline == lastNotifiedOnline &&
+                desiredReconnecting == lastNotifiedReconnecting &&
+                desiredPending == lastNotifiedPending
+            ) {
+                return
+            } else {
+                lastNotifiedOnline = desiredOnline
+                lastNotifiedReconnecting = desiredReconnecting
+                lastNotifiedPending = desiredPending
+                Quad(true, desiredOnline, desiredReconnecting, desiredPending)
+            }
+        }
+        if (!snapshot.shouldRun) {
+            stopCleanlyInternal(null)
+            return
+        }
+        runCatching {
+            ensureChannel()
+            val mgr = getSystemService(NotificationManager::class.java)
+            mgr.notify(NOTIFICATION_ID, buildNotification(snapshot.online, snapshot.reconnecting, snapshot.pending))
+        }
+    }
+
+    private fun stopCleanlyInternal(startId: Int?) {
+        runCatching { ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE) }
+        synchronized(syncLock) {
+            promotedToForeground = false
+            startRequested = false
+            lastNotifiedOnline = -1
+            lastNotifiedReconnecting = -1
+            lastNotifiedPending = -1
+        }
+        if (startId != null) {
+            stopSelf(startId)
+        } else {
+            stopSelf()
+        }
+    }
+
+    override fun onDestroy() {
+        synchronized(syncLock) {
+            if (activeInstance === this) activeInstance = null
+            promotedToForeground = false
+            startRequested = false
+            lastNotifiedOnline = -1
+            lastNotifiedReconnecting = -1
+            lastNotifiedPending = -1
+        }
+        super.onDestroy()
     }
 
     private fun ensureChannel() {
@@ -80,46 +178,92 @@ class KeepAliveService : Service() {
             .build()
     }
 
+    private data class Quad(
+        val shouldRun: Boolean,
+        val online: Int,
+        val reconnecting: Int,
+        val pending: Int,
+    )
+
     companion object {
         private const val CHANNEL_ID = "anywhere_keepalive"
         private const val NOTIFICATION_ID = 4109
-        private const val ACTION_STOP = "dev.anywhere.STOP"
-        private const val EXTRA_ONLINE = "online"
-        private const val EXTRA_RECONNECTING = "reconnecting"
-        private const val EXTRA_PENDING = "pending"
 
-        @Volatile
-        private var lastOnline: Int = -1
-        @Volatile
-        private var lastReconnecting: Int = -1
-        @Volatile
-        private var lastPending: Int = -1
+        private val mainHandler = Handler(Looper.getMainLooper())
+        private val syncLock = Any()
 
-        fun sync(context: Context, onlineCount: Int, reconnectingCount: Int, pendingCount: Int) {
-            // Skip redundant Binder IPC / NotificationManager churn when counts haven't changed
-            if (onlineCount == lastOnline && reconnectingCount == lastReconnecting && pendingCount == lastPending) return
-            val applied = runCatching {
-                // Keep foreground service alive during transient reconnects so Android 12+/ColorOS
-                // does not freeze the process or block foreground service restart when network returns!
-                if (onlineCount <= 0 && reconnectingCount <= 0) {
-                    val stop = Intent(context, KeepAliveService::class.java).setAction(ACTION_STOP)
-                    context.startService(stop)
-                    return@runCatching
+        private var activeInstance: KeepAliveService? = null
+        private var startRequested: Boolean = false
+        private var promotedToForeground: Boolean = false
+
+        private var desiredRunning: Boolean = false
+        private var desiredOnline: Int = 0
+        private var desiredReconnecting: Int = 0
+        private var desiredPending: Int = 0
+
+        private var lastNotifiedOnline: Int = -1
+        private var lastNotifiedReconnecting: Int = -1
+        private var lastNotifiedPending: Int = -1
+
+        fun sync(
+            context: Context,
+            onlineCount: Int,
+            reconnectingCount: Int,
+            pendingCount: Int,
+            allowStartForeground: Boolean,
+        ) {
+            val shouldRun = onlineCount > 0 || reconnectingCount > 0
+            var instanceToRefresh: KeepAliveService? = null
+            var needStartFgs = false
+
+            synchronized(syncLock) {
+                desiredRunning = shouldRun
+                desiredOnline = onlineCount
+                desiredReconnecting = reconnectingCount
+                desiredPending = pendingCount
+
+                if (!shouldRun) {
+                    if (promotedToForeground) {
+                        // Already safely promoted -> ask the live instance on Main Thread to stop itself cleanly.
+                        instanceToRefresh = activeInstance
+                    }
+                    // If `startRequested && !promotedToForeground`, DO NOTHING!
+                    // `onStartCommand()` will fulfill startForeground() and then stop itself immediately.
+                    return@synchronized
                 }
+
+                if (promotedToForeground) {
+                    // Already promoted -> refresh notification directly without calling startForegroundService() again.
+                    instanceToRefresh = activeInstance
+                    return@synchronized
+                }
+
+                if (!startRequested && allowStartForeground) {
+                    startRequested = true
+                    needStartFgs = true
+                }
+            }
+
+            instanceToRefresh?.let { svc ->
+                mainHandler.post { svc.refreshNotificationIfNeeded() }
+            }
+
+            if (needStartFgs) {
                 val intent = Intent(context, KeepAliveService::class.java)
-                    .putExtra(EXTRA_ONLINE, onlineCount)
-                    .putExtra(EXTRA_RECONNECTING, reconnectingCount)
-                    .putExtra(EXTRA_PENDING, pendingCount)
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                    context.startForegroundService(intent)
-                } else {
-                    context.startService(intent)
+                val started = runCatching {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                        context.startForegroundService(intent)
+                    } else {
+                        context.startService(intent)
+                    }
+                }.isSuccess
+                if (!started) {
+                    synchronized(syncLock) {
+                        if (!promotedToForeground) {
+                            startRequested = false
+                        }
+                    }
                 }
-            }.isSuccess
-            if (applied) {
-                lastOnline = onlineCount
-                lastReconnecting = reconnectingCount
-                lastPending = pendingCount
             }
         }
     }

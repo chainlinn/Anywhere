@@ -1,9 +1,11 @@
 # SSHJ / BouncyCastle / EdDSA crypto providers
 -keep class net.schmizz.sshj.** { *; }
+-keep class net.schmizz.keepalive.** { *; }
 -keep class org.bouncycastle.** { *; }
 -keep class net.i2p.crypto.eddsa.** { *; }
 -dontwarn org.bouncycastle.**
 -dontwarn net.schmizz.sshj.**
+-dontwarn net.schmizz.keepalive.**
 -dontwarn net.i2p.crypto.eddsa.**
 -dontwarn org.slf4j.**
 -dontwarn javax.naming.**

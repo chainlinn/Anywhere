@@ -45,4 +45,9 @@ class MainActivity : ComponentActivity() {
         super.onResume()
         (application as AnywhereApplication).repository.onAppForegroundResumed()
     }
+
+    override fun onStop() {
+        (application as AnywhereApplication).repository.onAppBackgrounded()
+        super.onStop()
+    }
 }
