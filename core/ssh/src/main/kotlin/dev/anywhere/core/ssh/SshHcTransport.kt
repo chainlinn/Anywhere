@@ -65,7 +65,9 @@ class SshHcTransport private constructor(
         val execSession = ssh.startSession()
         var execCmd: Session.Command? = null
         try {
-            val cmd = execSession.exec(command)
+            // Always wrap in POSIX `/bin/sh -c` so non-POSIX login shells (macOS `zsh` NOMATCH globs, `fish`, etc.)
+            // never abort POSIX probe/bootstrap commands before they reach `python3`.
+            val cmd = execSession.exec("exec /bin/sh -c ${shellQuote(command)}")
             execCmd = cmd
             val outBuf = ByteArrayOutputStream()
             val errBuf = ByteArrayOutputStream()
