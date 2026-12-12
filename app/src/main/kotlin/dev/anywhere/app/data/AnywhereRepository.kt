@@ -1987,13 +1987,18 @@ class AnywhereRepository(private val appContext: Context) {
                     neighborsByHost = nextNeighbors,
                 )
             }
-            val msg = if (res.ok) {
-                val finalAlias = res.link?.alias?.takeIf { it.isNotBlank() } ?: request.alias.ifBlank { "peer" }
-                "已在 ${request.consumer} 挂载 HC 设备「$finalAlias」"
-            } else {
-                res.error ?: "反向挂载失败"
+            val verifiedLive = res.ok &&
+                res.link != null &&
+                refreshedLinks.any { it.linkId == res.link.linkId && it.isLive }
+            val msg = when {
+                verifiedLive -> {
+                    val finalAlias = res.link!!.alias.takeIf { it.isNotBlank() } ?: request.alias.ifBlank { "peer" }
+                    "已在 ${request.consumer} 挂载 HC 设备「$finalAlias」"
+                }
+                res.ok -> "反向挂载建立后守护进程未保持存活，请重试或检查中枢 SSH/守护状态"
+                else -> res.error ?: "反向挂载失败"
             }
-            onResult(res.ok, res.link?.linkId, msg)
+            onResult(verifiedLive, if (verifiedLive) res.link?.linkId else null, msg)
         }
     }
 

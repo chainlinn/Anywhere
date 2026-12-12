@@ -16,6 +16,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -413,6 +414,30 @@ class CoreClient private constructor(
             stderr = decodeBase64Utf8(res.str("stderr")),
             timedOut = res.bool("timed_out") ?: false,
             truncated = res.bool("truncated") ?: false,
+        )
+    }
+
+    /**
+     * Runs a one-shot non-PTY command directly on the entry IP host over a multiplexed SSH2
+     * session channel when backed by `SshHcTransport` (so detached background daemons survive
+     * after the command exits instead of being reaped by `herdr-core`'s `machine.exec`).
+     * Falls back to `machine.exec` only for non-SSH test transports.
+     */
+    suspend fun execOnEntryHost(
+        command: String,
+        input: ByteArray? = null,
+        timeoutSec: Double = 30.0,
+    ): ExecResult {
+        val timeoutMs = (timeoutSec.coerceIn(1.0, 120.0) * 1000.0).toLong()
+        val direct = withContext(Dispatchers.IO) {
+            transport.execOnEntryHost(command = command, input = input, timeoutMs = timeoutMs)
+        }
+        if (direct != null) return direct
+        return execOnMachine(
+            argv = listOf("/bin/sh", "-c", command),
+            input = input,
+            onMachine = null,
+            timeoutSec = timeoutSec,
         )
     }
 

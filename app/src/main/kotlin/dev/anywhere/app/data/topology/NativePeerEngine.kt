@@ -45,15 +45,15 @@ class NativePeerEngine(context: Context) {
     }
 
     suspend fun checkHubEligibility(client: CoreClient): PeerHubCapability {
-        if (client.isClosed || !client.hello.hasMethod("machine.exec")) {
-            return PeerHubCapability(checked = true, available = false, error = "远端不支持 machine.exec")
+        if (client.isClosed) {
+            return PeerHubCapability(checked = true, available = false, error = "当前中枢未连接")
         }
         val probeLine =
-            """PATH="${'$'}PATH:/opt/homebrew/bin:/usr/local/bin:${'$'}HOME/.local/bin"; """ +
+            """export PATH="${'$'}PATH:/opt/homebrew/bin:/usr/local/bin:${'$'}HOME/.local/bin"; """ +
                 """p3=$(command -v python3 2>/dev/null || true); """ +
                 """hc=$(command -v hc 2>/dev/null || true); """ +
                 """printf '{"py":%s,"hc":%s}\n' "$([ -n "${'$'}p3" ] && echo true || echo false)" "$([ -n "${'$'}hc" ] && echo true || echo false)" """
-        val res = runCatching { client.execOnMachine(line = probeLine, timeoutSec = 6.0) }.getOrNull()
+        val res = runCatching { client.execOnEntryHost(command = probeLine, timeoutSec = 6.0) }.getOrNull()
             ?: return PeerHubCapability(checked = true, available = false, error = "中枢探测失败")
         val obj = parseLastJsonObject(res.stdout)
         val hasPy = obj?.bool("py") == true
@@ -72,10 +72,10 @@ class NativePeerEngine(context: Context) {
     }
 
     suspend fun listPeers(client: CoreClient): List<NativePeerLink> {
-        if (client.isClosed || !client.hello.hasMethod("machine.exec")) return emptyList()
+        if (client.isClosed) return emptyList()
         val res = runCatching {
-            client.execOnMachine(
-                argv = listOf("/bin/sh", "-c", buildPythonStdinShell("list")),
+            client.execOnEntryHost(
+                command = buildPythonStdinShell("list"),
                 input = hubScriptBytes,
                 timeoutSec = 8.0,
             )
@@ -85,7 +85,7 @@ class NativePeerEngine(context: Context) {
     }
 
     suspend fun connectPeer(client: CoreClient, request: ConnectPeerRequest): PeerActionResult {
-        if (client.isClosed || !client.hello.hasMethod("machine.exec")) {
+        if (client.isClosed) {
             return PeerActionResult(ok = false, error = "当前中枢未连接")
         }
         val cleanAlias = request.alias.trim()
@@ -105,8 +105,8 @@ class NativePeerEngine(context: Context) {
         val reqB64 = Base64.getEncoder().encodeToString(reqJson.toByteArray(StandardCharsets.UTF_8))
 
         val res = runCatching {
-            client.execOnMachine(
-                argv = listOf("/bin/sh", "-c", buildPythonStdinShell("connect $reqB64")),
+            client.execOnEntryHost(
+                command = buildPythonStdinShell("connect $reqB64"),
                 input = hubScriptBytes,
                 timeoutSec = 60.0,
             )
@@ -125,19 +125,23 @@ class NativePeerEngine(context: Context) {
         val ok = obj.bool("ok") == true
         val link = (obj["link"] as? JsonObject)?.let(::parsePeerLink)
         val err = obj.str("error")?.let { PeerSignatureParser.sanitizeDiagnostic(it) }
-        return PeerActionResult(ok = ok, link = link, error = err)
+        return PeerActionResult(
+            ok = ok && link != null,
+            link = link,
+            error = err ?: if (ok && link == null) "中枢未返回有效链路信息" else null,
+        )
     }
 
     suspend fun disconnectPeer(client: CoreClient, linkId: String): PeerActionResult {
-        if (client.isClosed || !client.hello.hasMethod("machine.exec")) {
+        if (client.isClosed) {
             return PeerActionResult(ok = false, error = "当前中枢未连接")
         }
         if (!PeerSignatureParser.isValidHcName(linkId)) {
             return PeerActionResult(ok = false, error = "无效链路 ID")
         }
         val res = runCatching {
-            client.execOnMachine(
-                argv = listOf("/bin/sh", "-c", buildPythonStdinShell("disconnect ${PeerSignatureParser.shellSingleQuote(linkId)}")),
+            client.execOnEntryHost(
+                command = buildPythonStdinShell("disconnect ${PeerSignatureParser.shellSingleQuote(linkId)}"),
                 input = hubScriptBytes,
                 timeoutSec = 28.0,
             )
@@ -154,12 +158,12 @@ class NativePeerEngine(context: Context) {
     }
 
     suspend fun disconnectAllPeers(client: CoreClient): PeerActionResult {
-        if (client.isClosed || !client.hello.hasMethod("machine.exec")) {
+        if (client.isClosed) {
             return PeerActionResult(ok = false, error = "当前中枢未连接")
         }
         val res = runCatching {
-            client.execOnMachine(
-                argv = listOf("/bin/sh", "-c", buildPythonStdinShell("disconnect-all")),
+            client.execOnEntryHost(
+                command = buildPythonStdinShell("disconnect-all"),
                 input = hubScriptBytes,
                 timeoutSec = 35.0,
             )
@@ -259,14 +263,14 @@ class NativePeerEngine(context: Context) {
         private val json = Json { ignoreUnknownKeys = true }
 
         /**
-         * Wraps `python3 -B -u - <args>` with automatic `SSH_AUTH_SOCK` discovery (macOS launchd & Linux)
-         * so even headless `hc` daemons seamlessly authenticate downstream SSH hops without user intervention.
+         * Wraps `python3 -B -u - <args>` with validated `SSH_AUTH_SOCK` discovery (macOS launchd & Linux)
+         * so non-interactive SSH exec channels seamlessly authenticate downstream SSH hops without user input.
          */
         fun buildPythonStdinShell(pyArgs: String): String =
-            """PATH="${'$'}PATH:/opt/homebrew/bin:/usr/local/bin:${'$'}HOME/.local/bin"; """ +
-                """if [ -z "${'$'}{SSH_AUTH_SOCK:-}" ] || [ ! -S "${'$'}{SSH_AUTH_SOCK:-}" ]; then """ +
-                """for s in /private/tmp/com.apple.launchd.*/Listeners /var/run/com.apple.launchd.*/Listeners "${'$'}{XDG_RUNTIME_DIR:-/run/user/$(id -u)}/ssh-agent.socket" "${'$'}{XDG_RUNTIME_DIR:-/run/user/$(id -u)}/keyring/ssh"; do """ +
-                """if [ -S "${'$'}s" ]; then export SSH_AUTH_SOCK="${'$'}s"; break; fi; done; fi; """ +
+            """export PATH="${'$'}PATH:/opt/homebrew/bin:/usr/local/bin:${'$'}HOME/.local/bin"; """ +
+                """if [ -z "${'$'}{SSH_AUTH_SOCK:-}" ] || ! ssh-add -l >/dev/null 2>&1; then """ +
+                """for _s in /var/run/com.apple.launchd.*/Listeners /private/tmp/com.apple.launchd.*/Listeners "${'$'}{XDG_RUNTIME_DIR:-/run/user/$(id -u)}/ssh-agent.socket" "${'$'}{XDG_RUNTIME_DIR:-/run/user/$(id -u)}/keyring/ssh" /tmp/ssh-*/agent.*; do """ +
+                """if [ -S "${'$'}_s" ] && SSH_AUTH_SOCK="${'$'}_s" ssh-add -l >/dev/null 2>&1; then export SSH_AUTH_SOCK="${'$'}_s"; break; fi; done; fi; """ +
                 """exec python3 -B -u - $pyArgs"""
 
         fun parseNeighborProbeStdout(

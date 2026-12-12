@@ -1,6 +1,7 @@
 package dev.anywhere.core.ssh
 
 import dev.anywhere.core.protocol.ByteTransport
+import dev.anywhere.core.protocol.ExecResult
 import net.schmizz.keepalive.KeepAliveProvider
 import net.schmizz.keepalive.KeepAliveRunner
 import net.schmizz.sshj.DefaultConfig
@@ -9,6 +10,7 @@ import net.schmizz.sshj.connection.channel.direct.Session
 import net.schmizz.sshj.transport.verification.HostKeyVerifier
 import net.schmizz.sshj.userauth.UserAuthException
 import net.schmizz.sshj.userauth.password.PasswordUtils
+import java.io.ByteArrayOutputStream
 import java.io.Closeable
 import java.io.IOException
 import java.io.InputStream
@@ -16,6 +18,7 @@ import java.io.OutputStream
 import java.net.InetAddress
 import java.net.Socket
 import java.security.PublicKey
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 import javax.net.SocketFactory
@@ -49,6 +52,104 @@ class SshHcTransport private constructor(
         runCatching { ssh.timeout = STREAMING_TIMEOUT_MS }
     }
 
+    /**
+     * Multiplexes an independent non-PTY SSH2 exec channel over the already-authenticated SSH transport.
+     * Because execution is owned directly by host `sshd` (not `herdr-core`'s `machine.exec`), detached
+     * `setsid()` daemons spawned here survive cleanly after the channel closes.
+     */
+    override fun execOnEntryHost(command: String, input: ByteArray?, timeoutMs: Long): ExecResult {
+        if (closed.get() || !ssh.isConnected) {
+            throw IOException("SSH transport is closed")
+        }
+        val startNs = System.nanoTime()
+        val execSession = ssh.startSession()
+        var execCmd: Session.Command? = null
+        try {
+            val cmd = execSession.exec(command)
+            execCmd = cmd
+            val outBuf = ByteArrayOutputStream()
+            val errBuf = ByteArrayOutputStream()
+            val truncated = AtomicBoolean(false)
+
+            val outThread = thread(isDaemon = true, name = "ssh-exec-out") {
+                val tmp = ByteArray(8_192)
+                runCatching {
+                    val ins = cmd.inputStream
+                    while (true) {
+                        val n = ins.read(tmp)
+                        if (n <= 0) break
+                        if (outBuf.size() < MAX_EXEC_STDOUT_BYTES) {
+                            val take = minOf(n, MAX_EXEC_STDOUT_BYTES - outBuf.size())
+                            outBuf.write(tmp, 0, take)
+                            if (take < n) truncated.set(true)
+                        } else {
+                            truncated.set(true)
+                        }
+                    }
+                }
+            }
+            val errThread = thread(isDaemon = true, name = "ssh-exec-err") {
+                val tmp = ByteArray(4_096)
+                runCatching {
+                    val ins = cmd.errorStream
+                    while (true) {
+                        val n = ins.read(tmp)
+                        if (n <= 0) break
+                        if (errBuf.size() < MAX_EXEC_STDERR_BYTES) {
+                            errBuf.write(tmp, 0, minOf(n, MAX_EXEC_STDERR_BYTES - errBuf.size()))
+                        }
+                    }
+                }
+            }
+
+            // Stream optional stdin payload (e.g. `anywhere_peer_hub.py`) and send clean SSH_MSG_CHANNEL_EOF
+            val inThread = thread(isDaemon = true, name = "ssh-exec-in") {
+                runCatching {
+                    val os = cmd.outputStream
+                    if (input != null && input.isNotEmpty()) {
+                        var off = 0
+                        while (off < input.size) {
+                            val len = minOf(16_384, input.size - off)
+                            os.write(input, off, len)
+                            off += len
+                        }
+                        os.flush()
+                    }
+                    os.close()
+                }
+            }
+
+            val boundMs = timeoutMs.coerceIn(1_000L, 120_000L)
+            var timedOut = false
+            try {
+                cmd.join(boundMs, TimeUnit.MILLISECONDS)
+            } catch (_: Exception) {
+                timedOut = true
+            }
+            if (cmd.isOpen) {
+                timedOut = true
+                runCatching { cmd.close() }
+            }
+            inThread.join(500L)
+            outThread.join(1_500L)
+            errThread.join(1_000L)
+
+            val elapsedMs = ((System.nanoTime() - startNs) / 1_000_000L).coerceAtLeast(1L)
+            return ExecResult(
+                code = cmd.exitStatus,
+                signal = null,
+                ms = elapsedMs,
+                stdout = outBuf.toString(Charsets.UTF_8.name()),
+                stderr = errBuf.toString(Charsets.UTF_8.name()),
+                timedOut = timedOut,
+                truncated = truncated.get(),
+            )
+        } finally {
+            runCatching { execCmd?.close() }
+            runCatching { execSession.close() }
+        }
+    }
+
     override fun close() {
         if (!closed.compareAndSet(false, true)) return
         runCatching { command.outputStream.close() }
@@ -65,6 +166,8 @@ class SshHcTransport private constructor(
         private const val KEEPALIVE_SEC = 12
         private const val KEEPALIVE_MAX_MISSED = 2
         private const val MAX_STDERR_BYTES = 8_192
+        private const val MAX_EXEC_STDOUT_BYTES = 1_048_576
+        private const val MAX_EXEC_STDERR_BYTES = 65_536
 
         private val lowLatencySocketFactory = object : SocketFactory() {
             private val delegate = getDefault()

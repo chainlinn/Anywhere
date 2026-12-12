@@ -638,6 +638,7 @@ class PeerLinkRecord:
     def _inspect_alias_on_consumer(self):
         try:
             ls_sh = (
+                'PATH="$PATH:/opt/homebrew/bin:/usr/local/bin:$HOME/.local/bin"; '
                 'p=$(command -v hc 2>/dev/null) || p="$HOME/.local/bin/hc"; '
                 '[ -x "$p" ] || exit 127; '
                 '"$p" machine ls --json'
@@ -715,6 +716,7 @@ class PeerLinkRecord:
                 elif pre_status == "owned":
                     try:
                         rm_sh = (
+                            'PATH="$PATH:/opt/homebrew/bin:/usr/local/bin:$HOME/.local/bin"; '
                             'p=$(command -v hc 2>/dev/null) || p="$HOME/.local/bin/hc"; '
                             '[ -x "$p" ] || exit 127; '
                             f'"$p" machine rm {shlex.quote(self.alias)} --json'
@@ -864,27 +866,52 @@ class PeerBridgeHandler(socketserver.BaseRequestHandler):
                 rec.session_procs.add(proc)
             sock.settimeout(None)
             sock.sendall(b"OK\n")
-            if extra and proc.stdin:
-                proc.stdin.write(extra)
-                proc.stdin.flush()
-            s_fd, p_out = sock.fileno(), proc.stdout.fileno()
+            in_fd, p_out = proc.stdin.fileno(), proc.stdout.fileno()
+
+            def write_all_fd(fd, data):
+                mv = memoryview(data)
+                done = 0
+                while done < len(mv):
+                    n = os.write(fd, mv[done:])
+                    if n <= 0:
+                        raise OSError("short pipe write")
+                    done += n
+
+            def pump_sock_to_child():
+                try:
+                    if extra:
+                        write_all_fd(in_fd, extra)
+                        with rec.lock:
+                            rec.bytes_relayed += len(extra)
+                    while not rec.cancelled:
+                        d = sock.recv(65536)
+                        if not d:
+                            break
+                        write_all_fd(in_fd, d)
+                        with rec.lock:
+                            rec.bytes_relayed += len(d)
+                except OSError:
+                    pass
+                finally:
+                    try:
+                        proc.stdin.close()
+                    except OSError:
+                        pass
+
+            t_up = threading.Thread(target=pump_sock_to_child, daemon=True)
+            t_up.start()
             while not rec.cancelled:
-                r, _, _ = select.select([s_fd, p_out], [], [], 15.0)
-                if s_fd in r:
-                    d = sock.recv(32768)
-                    if not d:
-                        break
-                    proc.stdin.write(d)
-                    proc.stdin.flush()
-                    with rec.lock:
-                        rec.bytes_relayed += len(d)
-                if p_out in r:
-                    d = os.read(p_out, 32768)
-                    if not d:
-                        break
-                    sock.sendall(d)
-                    with rec.lock:
-                        rec.bytes_relayed += len(d)
+                d = os.read(p_out, 65536)
+                if not d:
+                    break
+                sock.sendall(d)
+                with rec.lock:
+                    rec.bytes_relayed += len(d)
+            try:
+                sock.shutdown(socket.SHUT_WR)
+            except OSError:
+                pass
+            t_up.join(timeout=1.0)
         except Exception:
             pass
         finally:
@@ -906,6 +933,7 @@ class PeerBridgeHandler(socketserver.BaseRequestHandler):
                 argv += ["--session", route["session"]]
             return argv
         remote_hc = (
+            'PATH="$PATH:/opt/homebrew/bin:/usr/local/bin:$HOME/.local/bin"; '
             'p=$(command -v hc 2>/dev/null) || p="$HOME/.local/bin/hc"; '
             '[ -x "$p" ] || { echo "hc not found" >&2; exit 127; }; '
             f'exec "$p" connect{sess_args}'
@@ -958,6 +986,7 @@ class PeerHubDaemon:
 
     def _pick_alias_on_consumer(self, consumer_name, provider_name, requested_alias, expected_provider_id=None):
         ls_sh = (
+            'PATH="$PATH:/opt/homebrew/bin:/usr/local/bin:$HOME/.local/bin"; '
             'p=$(command -v hc 2>/dev/null) || p="$HOME/.local/bin/hc"; '
             '[ -x "$p" ] || { echo "hc not found on consumer" >&2; exit 127; }; '
             '"$p" machine ls --json'
@@ -1190,6 +1219,7 @@ class PeerHubDaemon:
 
         # Omit `--temp` so native `hc` & Herdr GUI sync spaces cleanly on the reverse machine!
         add_sh = (
+            'PATH="$PATH:/opt/homebrew/bin:/usr/local/bin:$HOME/.local/bin"; '
             'p=$(command -v hc 2>/dev/null) || p="$HOME/.local/bin/hc"; '
             '[ -x "$p" ] || { echo "hc not found" >&2; exit 127; }; '
             f'"$p" machine add --name {shlex.quote(rec.alias)} --via {shlex.quote(via_cmd)} --json'
@@ -1220,7 +1250,11 @@ class PeerHubDaemon:
             raise RuntimeError(f"远端注册失败: {err or add_proc.returncode}")
 
         # Post-add liveness & identity verification: poll until state == "connected"
-        verify_sh = 'p=$(command -v hc 2>/dev/null) || p="$HOME/.local/bin/hc"; "$p" machine ls --json'
+        verify_sh = (
+            'PATH="$PATH:/opt/homebrew/bin:/usr/local/bin:$HOME/.local/bin"; '
+            'p=$(command -v hc 2>/dev/null) || p="$HOME/.local/bin/hc"; '
+            '"$p" machine ls --json'
+        )
         deadline = time.monotonic() + VERIFY_TIMEOUT_SEC
         added = None
         while True:
@@ -1352,6 +1386,7 @@ def run_daemon_forever():
     def on_sig(_s, _f):
         daemon.running = False
 
+    signal.signal(signal.SIGHUP, signal.SIG_IGN)
     for sig in (signal.SIGTERM, signal.SIGINT):
         signal.signal(sig, on_sig)
 
@@ -1399,7 +1434,11 @@ def run_daemon_forever():
 def spawn_daemon_in_memory():
     pid = os.fork()
     if pid > 0:
-        deadline = time.monotonic() + 4.0
+        try:
+            os.waitpid(pid, 0)
+        except ChildProcessError:
+            pass
+        deadline = time.monotonic() + 4.5
         while time.monotonic() < deadline:
             if os.path.exists(SOCK_PATH):
                 try:
@@ -1407,7 +1446,7 @@ def spawn_daemon_in_memory():
                     return
                 except Exception:
                     pass
-            time.sleep(0.08)
+            time.sleep(0.06)
         raise RuntimeError("peer hub daemon failed to start")
     os.setsid()
     pid2 = os.fork()
@@ -1419,8 +1458,13 @@ def spawn_daemon_in_memory():
             os.dup2(devnull, fd)
         except OSError:
             pass
-    if devnull > 2:
-        os.close(devnull)
+    try:
+        max_fd = os.sysconf("SC_OPEN_MAX")
+        if not isinstance(max_fd, int) or max_fd < 64 or max_fd > 4096:
+            max_fd = 1024
+    except Exception:
+        max_fd = 1024
+    os.closerange(3, max_fd)
     run_daemon_forever()
     os._exit(0)
 

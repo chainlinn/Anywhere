@@ -18,4 +18,15 @@ interface ByteTransport : Closeable {
 
     /** Switches transport from bounded handshake timeout to long-lived streaming mode after `hello`. */
     fun enterStreamingMode() {}
+
+    /**
+     * Optional direct entry-host shell exec multiplexed over the underlying SSH2 connection
+     * (owned by native `sshd`, bypassing `herdr-core`'s `machine.exec` child-tree reaper so
+     * detached reverse-peer hub daemons stay alive cleanly). Returns `null` if unsupported.
+     */
+    fun execOnEntryHost(
+        command: String,
+        input: ByteArray? = null,
+        timeoutMs: Long = 30_000L,
+    ): ExecResult? = null
 }
