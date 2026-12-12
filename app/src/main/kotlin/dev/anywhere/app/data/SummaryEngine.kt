@@ -41,18 +41,11 @@ data class RemoteModelOption(
 
 enum class SummaryMode(val wireValue: String) {
     CARD("card"),
-    CHAT("chat"),
     BRIEF("brief"),
-}
-
-enum class ChatSummaryKind {
-    ACTION,
-    FYI,
 }
 
 data class SummaryResult(
     val summary: String,
-    val kind: ChatSummaryKind = ChatSummaryKind.ACTION,
     val usedModelId: String = "",
     val error: String? = null,
 ) {
@@ -71,7 +64,7 @@ data class SessionBriefResult(
 }
 
 /**
- * Zero-intrusion remote model scanner & one-shot status summarizer.
+ * Zero-intrusion remote model scanner & one-shot status/brief summarizer.
  *
  * - Discovers `~/.pi/agent/models.json` across every connected IP host and its online federated
  *   machines using stock `herdr-core` `machine.exec` (read-only, zero remote files written).
@@ -90,14 +83,6 @@ object SummaryEngine {
         "cpa/gpt-6.2-sol",
         "gpt-6.2-sol",
         "gpt-6-sol",
-    )
-
-    /**
-     * Kotlin-side conservative safety floor mirroring Anytime's `summarize.py`:
-     * any question, confirmation prompt, or non-negated failure phrasing is ALWAYS `ACTION`.
-     */
-    private val ACTION_SAFETY_RE = Regex(
-        """[?？]|请确认|等待确认|待确认|待审批|请审批|是否需要|要不要|需要你|请选择|(?<!没有)(?<![无零未0])(?:报错|失败|异常|冲突|阻塞)""",
     )
 
     suspend fun scanHostModels(
@@ -230,14 +215,14 @@ object SummaryEngine {
         status: String,
         title: String,
         screen: String,
-        mode: SummaryMode,
+        mode: SummaryMode = SummaryMode.CARD,
     ): SummaryResult {
         val trimmedScreen = screen.trim()
         if (trimmedScreen.isEmpty()) {
-            return SummaryResult(summary = "", kind = ChatSummaryKind.ACTION, error = "empty screen")
+            return SummaryResult(summary = "", error = "empty screen")
         }
         if (!client.hello.hasMethod("machine.exec") || client.isClosed) {
-            return SummaryResult(summary = "", kind = ChatSummaryKind.ACTION, error = "machine.exec unavailable")
+            return SummaryResult(summary = "", error = "machine.exec unavailable")
         }
 
         val payload = buildJsonObject {
@@ -257,19 +242,17 @@ object SummaryEngine {
                 timeoutSec = 16.0,
             )
         }.getOrElse { err ->
-            return SummaryResult(summary = "", kind = ChatSummaryKind.ACTION, error = err.message ?: "exec failed")
+            return SummaryResult(summary = "", error = err.message ?: "exec failed")
         }
 
         if (execRes.timedOut) {
-            return SummaryResult(summary = "", kind = ChatSummaryKind.ACTION, error = "summary timed out")
+            return SummaryResult(summary = "", error = "summary timed out")
         }
-        return parseSummaryStdout(execRes.stdout, status, mode, execRes.stderr)
+        return parseSummaryStdout(execRes.stdout, execRes.stderr)
     }
 
     fun parseSummaryStdout(
         stdout: String,
-        status: String,
-        mode: SummaryMode,
         stderr: String = "",
     ): SummaryResult {
         val jsonLine = stdout.lineSequence()
@@ -278,35 +261,20 @@ object SummaryEngine {
             .lastOrNull()
             ?: return SummaryResult(
                 summary = "",
-                kind = ChatSummaryKind.ACTION,
                 error = stderr.trim().ifBlank { "no summary json output" },
             )
 
         val obj = runCatching { json.parseToJsonElement(jsonLine) as? JsonObject }.getOrNull()
-            ?: return SummaryResult(summary = "", kind = ChatSummaryKind.ACTION, error = "invalid summary json")
+            ?: return SummaryResult(summary = "", error = "invalid summary json")
 
         val summary = obj.str("summary")?.trim().orEmpty()
         val err = obj.str("error")?.takeIf { it.isNotBlank() }
         val usedModel = obj.str("model").orEmpty()
         if (summary.isEmpty()) {
-            return SummaryResult(summary = "", kind = ChatSummaryKind.ACTION, usedModelId = usedModel, error = err ?: "empty summary")
+            return SummaryResult(summary = "", usedModelId = usedModel, error = err ?: "empty summary")
         }
-
-        val kind = if (mode == SummaryMode.CHAT) {
-            val rawKind = obj.str("kind")?.trim()?.lowercase()
-            val statusNorm = status.trim().lowercase()
-            if (statusNorm == "done" && rawKind == "fyi" && !ACTION_SAFETY_RE.containsMatchIn(summary)) {
-                ChatSummaryKind.FYI
-            } else {
-                ChatSummaryKind.ACTION
-            }
-        } else {
-            ChatSummaryKind.ACTION
-        }
-
         return SummaryResult(
             summary = summary,
-            kind = kind,
             usedModelId = usedModel,
             error = null,
         )
@@ -400,8 +368,7 @@ object SummaryEngine {
 
     /**
      * Stateless, zero-dependency Python 3 stdlib summarizer executed ephemerally via `python3 -c`
-     * on the model-owning host. Reads JSON input from stdin and credentials locally from
-     * `~/.pi/agent/models.json` — mirrors Anytime desktop `summarize.py` verbatim.
+     * on the model-owning host. Supports `card` (Spaces/Inbox 1-line summary) and `brief` (Timeline JSON).
      */
     internal val INLINE_SUMMARIZER_PY: String = """
 import json, os, re, sys, urllib.error, urllib.parse, urllib.request
@@ -415,14 +382,6 @@ PROMPT_CARD = (
     "突出关键对象与数字；不要任何前缀、不要引号、不要句号、不要换行、不要寒暄。"
 )
 
-PROMPT_CHAT = (
-    "你是工作群里的开发 Agent 汇报助手。根据最近一段终端屏幕内容，严格按单行格式输出：[ACTION] 汇报正文 或 [FYI] 汇报正文\n"
-    "1. 分类规则（宁可保守，绝不误判）：\n"
-    "- 仅当状态为 done，且任务已干净彻底收尾、无任何报错/警告、无待确认选项、无提问、无待审方案、无后续待拍板事项（如纯查询已完整答完、构建/测试/安装/推送全部成功收尾）时，才输出 [FYI]。\n"
-    "- 其他一切情况（状态为 blocked、有任何问号/确认/选项/报错/失败/跳过/待审方案/后续建议/输出截断看不清收尾，或只要有一丝不确定），一律保守输出 [ACTION]。\n"
-    "2. 汇报正文：1到2句简短自然的中文（20-55字），像同事在群里汇报一样直接说明结果或卡点，保留关键文件名、命令、错误或数字；不要引号、不要换行、不要客套寒暄。"
-)
-
 PROMPT_BRIEF = (
     "你是极简开发会话简报器。根据当前窗口最近的对话摘录、产物与状态，输出严格的单行 JSON："
     '{"goal":"...","now":"...","next":"..."}。\n'
@@ -433,9 +392,6 @@ PROMPT_BRIEF = (
     "- 纯中文极简风格，不要 Markdown、不要引号包裹、不要换行。"
 )
 
-ACTION_SAFETY_RE = re.compile(
-    r"[?？]|请确认|等待确认|待确认|待审批|请审批|是否需要|要不要|需要你|请选择|(?<!没有)(?<![无零未0])(?:报错|失败|异常|冲突|阻塞)"
-)
 DIRECT_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 def is_local_url(url):
@@ -507,34 +463,6 @@ def clean_summary(raw, max_len=48):
     if len(text) > max_len:
         text = text[: max_len - 1].rstrip() + "…"
     return text
-
-def parse_chat_output(raw, status, max_len=110):
-    if not raw:
-        return "", "action"
-    status_norm = (status or "").strip().lower()
-    cleaned_raw = re.sub(r"^```[a-zA-Z]*\s*|\s*```$", "", raw.strip()).strip()
-    if cleaned_raw.startswith("{") and cleaned_raw.endswith("}"):
-        try:
-            obj = json.loads(cleaned_raw)
-            if isinstance(obj, dict) and isinstance(obj.get("summary"), str):
-                tag = str(obj.get("kind") or "action").strip().lower()
-                text = clean_summary(obj["summary"], max_len)
-                kind = "fyi" if (status_norm == "done" and tag == "fyi" and not ACTION_SAFETY_RE.search(text)) else "action"
-                return text, kind
-        except Exception:
-            pass
-    lines = [ln.strip() for ln in cleaned_raw.splitlines() if ln.strip()]
-    first = lines[0] if lines else ""
-    m = re.match(r"^\[(FYI|ACTION)\]\s*(.+)$", first, flags=re.IGNORECASE)
-    if m:
-        tag = m.group(1).lower()
-        body = m.group(2)
-    else:
-        tag = "action"
-        body = first
-    text = clean_summary(body, max_len)
-    kind = "fyi" if (status_norm == "done" and tag == "fyi" and text and not ACTION_SAFETY_RE.search(text)) else "action"
-    return text, kind
 
 def parse_brief_output(raw):
     if not raw:
@@ -622,20 +550,18 @@ def main():
     title = req.get("title") or ""
     screen = req.get("screen") or ""
     mode = req.get("mode") or "card"
-    is_chat = mode == "chat"
     is_brief = mode == "brief"
     if not screen.strip():
-        out = {"goal": "", "now": "", "next": ""} if is_brief else {"summary": "", "kind": "action"}
+        out = {"goal": "", "now": "", "next": ""} if is_brief else {"summary": ""}
         print(json.dumps(out, ensure_ascii=False))
         return
     items = load_all_configs()
     cands = select_candidates(items, model_id, provider_key)
     if not cands:
-        out = {"goal": "", "now": "", "next": "", "error": "model not found"} if is_brief else {"summary": "", "kind": "action", "error": "model not found"}
+        out = {"goal": "", "now": "", "next": "", "error": "model not found"} if is_brief else {"summary": "", "error": "model not found"}
         print(json.dumps(out, ensure_ascii=False))
         sys.exit(1)
-    system_prompt = PROMPT_BRIEF if is_brief else (PROMPT_CHAT if is_chat else PROMPT_CARD)
-    max_len = 110 if is_chat else 48
+    system_prompt = PROMPT_BRIEF if is_brief else PROMPT_CARD
     user_prompt = ("会话：" + title + "\n状态：" + status + "\n对话摘录：\n" + screen) if is_brief else ("窗口：" + title + "\n状态：" + status + "\n最近屏幕：\n" + screen)
     last_err = ""
     for cfg in cands:
@@ -647,13 +573,8 @@ def main():
                     parsed["model"] = cfg["id"]
                     print(json.dumps(parsed, ensure_ascii=False))
                     return
-            elif is_chat:
-                summary, kind = parse_chat_output(raw, status, max_len)
-                if summary:
-                    print(json.dumps({"summary": summary, "kind": kind, "model": cfg["id"]}, ensure_ascii=False))
-                    return
             else:
-                summary = clean_summary(raw, max_len)
+                summary = clean_summary(raw, 48)
                 if summary:
                     print(json.dumps({"summary": summary, "model": cfg["id"]}, ensure_ascii=False))
                     return
@@ -665,14 +586,14 @@ def main():
         except Exception as e:
             last_err = cfg["id"] + ": " + str(e)
             continue
-    out = {"goal": "", "now": "", "next": "", "error": last_err} if is_brief else {"summary": "", "kind": "action", "error": last_err}
+    out = {"goal": "", "now": "", "next": "", "error": last_err} if is_brief else {"summary": "", "error": last_err}
     print(json.dumps(out, ensure_ascii=False))
     sys.exit(1)
 
 try:
     main()
 except Exception as exc:
-    print(json.dumps({"summary": "", "kind": "action", "error": str(exc)}, ensure_ascii=False))
+    print(json.dumps({"summary": "", "error": str(exc)}, ensure_ascii=False))
     sys.exit(1)
 """.trimIndent()
 }

@@ -78,38 +78,22 @@ class SummaryEngineTest {
     }
 
     @Test
-    fun parseSummaryStdoutEnforcesConservativeActionSafetyFloor() {
-        val cleanFyi = SummaryEngine.parseSummaryStdout(
-            stdout = """{"summary":"Gradle 打包与测试全部通过，没有报错，已安装到手机","kind":"fyi","model":"cpa/deepseek-flash"}""",
-            status = "done",
-            mode = SummaryMode.CHAT,
+    fun parseSummaryStdoutExtractsCardSummaryCleanly() {
+        val card = SummaryEngine.parseSummaryStdout(
+            stdout = """{"summary":"Gradle 打包与测试全部通过","model":"cpa/deepseek-flash"}""",
         )
-        assertTrue(cleanFyi.isSuccess)
-        assertEquals(ChatSummaryKind.FYI, cleanFyi.kind)
-
-        // Even if model mistakenly tags FYI, a question mark forces ACTION!
-        val questionGuarded = SummaryEngine.parseSummaryStdout(
-            stdout = """{"summary":"补丁已生成，是否需要推送到远程？","kind":"fyi","model":"cpa/deepseek-flash"}""",
-            status = "done",
-            mode = SummaryMode.CHAT,
-        )
-        assertEquals(ChatSummaryKind.ACTION, questionGuarded.kind)
-
-        // Blocked status is NEVER FYI!
-        val blockedGuarded = SummaryEngine.parseSummaryStdout(
-            stdout = """{"summary":"已就绪","kind":"fyi","model":"cpa/deepseek-flash"}""",
-            status = "blocked",
-            mode = SummaryMode.CHAT,
-        )
-        assertEquals(ChatSummaryKind.ACTION, blockedGuarded.kind)
+        assertTrue(card.isSuccess)
+        assertEquals("Gradle 打包与测试全部通过", card.summary)
+        assertEquals("cpa/deepseek-flash", card.usedModelId)
     }
 
     @Test
     fun inlinePythonScriptHasNoUnintendedKotlinDollarInterpolation() {
         val script = SummaryEngine.INLINE_SUMMARIZER_PY
         assertTrue(script.contains("def main():"))
-        assertTrue(script.contains("PROMPT_CHAT"))
-        assertTrue(script.contains("ACTION_SAFETY_RE"))
+        assertTrue(script.contains("PROMPT_CARD"))
+        assertTrue(script.contains("PROMPT_BRIEF"))
+        assertFalse(script.contains("PROMPT_CHAT"))
         assertFalse(script.contains("null"))
     }
 }

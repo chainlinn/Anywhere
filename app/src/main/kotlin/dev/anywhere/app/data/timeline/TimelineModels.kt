@@ -52,6 +52,8 @@ data class TimelineBrief(
     val isAiDigest: Boolean = false,
     val modelLabel: String = "",
     val episodeStartTsMs: Long = 0L,
+    val episodeStartKnown: Boolean = true,
+    val focusSliced: Boolean = false,
 )
 
 @Immutable
@@ -76,6 +78,8 @@ data class TerminalTimelineUi(
     val isLoading: Boolean = false,
     val isAiRefreshing: Boolean = false,
     val activeToolSummary: String? = null,
+    val screenTail: String = "",
+    val startedAtMs: Long = 0L,
     val brief: TimelineBrief? = null,
     val turns: List<TimelineTurn> = emptyList(),
     val artifacts: List<TimelineArtifact> = emptyList(),
@@ -86,10 +90,45 @@ data class TerminalTimelineUi(
 ) {
     val sourceBadge: String
         get() = when (source.lowercase()) {
-            "antigravity" -> "AGY"
-            "claude" -> "CC"
-            "pi" -> "Pi"
-            "shell" -> "Shell"
+            "antigravity" -> "agy"
+            "claude" -> "cc"
+            "pi" -> "pi"
+            "shell" -> "shell"
             else -> ""
         }
+}
+
+@Immutable
+data class InboxItem(
+    val id: String,
+    val globalKey: String,
+    val focusGlobalKey: String,
+    val hostId: String,
+    val address: String,
+    val focusAddress: String,
+    val dismissKey: String,
+    val title: String,
+    val machineLabel: String,
+    val spaceName: String,
+    val programName: String,
+    val isAgent: Boolean,
+    val status: String, // "blocked" | "done"
+    val blockKind: String? = null,
+    val blockedHelpers: Int = 0,
+    val turn: Long = 0L,
+    val subtitle: String = "",
+    val observedAtMs: Long = 0L,
+) {
+    val isBlocked: Boolean get() = status == "blocked"
+    val isPermission: Boolean get() = isBlocked && blockKind == "permission"
+}
+
+@Immutable
+data class InboxSnapshot(
+    val items: List<InboxItem> = emptyList(),
+    val blockedCount: Int = 0,
+    val doneCount: Int = 0,
+    val latchedDoneByGlobalKey: Map<String, Long> = emptyMap(),
+) {
+    val count: Int get() = items.size
 }

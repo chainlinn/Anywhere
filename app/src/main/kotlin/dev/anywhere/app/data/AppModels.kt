@@ -1,6 +1,7 @@
 package dev.anywhere.app.data
 
 import androidx.compose.runtime.Immutable
+import dev.anywhere.app.data.timeline.InboxSnapshot
 import dev.anywhere.app.data.timeline.TerminalTimelineUi
 import dev.anywhere.app.data.topology.NativePeerLink
 import dev.anywhere.app.data.topology.PeerHubCapability
@@ -72,53 +73,6 @@ data class UnifiedTerminal(
         ).joinToString(" · ")
 }
 
-enum class DispatchRole { AGENT, USER }
-enum class DeliveryState { SENDING, SENT, FAILED }
-
-@Immutable
-data class DispatchMessage(
-    val id: String,
-    val role: DispatchRole,
-    val hostId: String,
-    val address: String,
-    val globalKey: String,
-    val senderName: String,
-    val locationLabel: String,
-    val programName: String,
-    val text: String,
-    val statusWord: String = "done",
-    val blockKind: String? = null,
-    val isActionRequired: Boolean = true,
-    val isResolved: Boolean = false,
-    val resolvedByReply: Boolean = false,
-    val sourceTurn: Long = 0L,
-    val manuallyReopened: Boolean = false,
-    val createdMs: Long = System.currentTimeMillis(),
-    val screenPreview: String? = null,
-    val screenExpanded: Boolean = false,
-    val screenLoading: Boolean = false,
-    val quoteName: String? = null,
-    val quoteText: String? = null,
-    val deliveryState: DeliveryState = DeliveryState.SENT,
-    val targetNames: List<String> = emptyList(),
-    val errorText: String? = null,
-) {
-    val isActionPending: Boolean get() = role == DispatchRole.AGENT && isActionRequired && !isResolved
-    val isBlockedPending: Boolean get() = isActionPending && (statusWord == "blocked" || statusWord == "error")
-    val isPermissionPending: Boolean get() = isBlockedPending && blockKind == "permission"
-    val isFyiPending: Boolean get() = role == DispatchRole.AGENT && !isActionRequired && !isResolved
-}
-
-@Immutable
-data class ReplyQuote(
-    val messageId: String,
-    val globalKey: String,
-    val hostId: String,
-    val address: String,
-    val senderName: String,
-    val previewText: String,
-)
-
 @Immutable
 data class ActiveTerminalUi(
     val globalKey: String,
@@ -143,7 +97,7 @@ data class UndoDismissBanner(
     val id: String,
     val label: String,
     val globalKey: String,
-    val messageId: String? = null,
+    val dismissKey: String,
     val expiresAtMs: Long,
 )
 
@@ -151,7 +105,8 @@ data class UndoDismissBanner(
 data class AnywhereUiState(
     val hosts: List<HostRuntimeSnapshot> = emptyList(),
     val terminals: List<UnifiedTerminal> = emptyList(),
-    val messages: List<DispatchMessage> = emptyList(),
+    val inbox: InboxSnapshot = InboxSnapshot(),
+    val focusedTimelineKey: String? = null,
     val recentKeys: List<String> = emptyList(),
     val optimisticPins: Map<String, Boolean> = emptyMap(),
     val machineProfiles: Map<String, MachineProfileDto> = emptyMap(),
@@ -163,8 +118,6 @@ data class AnywhereUiState(
     val neighborsByHost: Map<String, Map<String, RemoteNeighborSnapshot>> = emptyMap(),
     val timelineByTerminal: Map<String, TerminalTimelineUi> = emptyMap(),
     val pendingUndoDismiss: UndoDismissBanner? = null,
-    val dispatchTargetKey: String? = null,
-    val replyQuote: ReplyQuote? = null,
     val activeTerminal: ActiveTerminalUi? = null,
     val darkTheme: Boolean = true,
     val terminalFontSp: Float = 13f,
@@ -173,7 +126,6 @@ data class AnywhereUiState(
     val selectedSummaryModelKey: String? = null,
     val scanningModels: Boolean = false,
     val lastModelScanMs: Long? = null,
-    val draftingAgents: List<String> = emptyList(),
     val cardSummaries: Map<String, String> = emptyMap(),
     val devicePublicKey: String = "",
     val deviceKeyFingerprint: String = "",
@@ -198,51 +150,15 @@ data class AnywhereUiState(
     fun isTerminalPinned(term: UnifiedTerminal): Boolean =
         optimisticPins[term.globalKey] ?: term.record.isPinned
 
-    val pendingDispatchCount: Int
-        get() = messages.count { it.isActionPending }
+    /** Single authoritative global pending count from [InboxSnapshot]. */
+    val pendingCount: Int get() = inbox.count
 
-    /**
-     * Single source of truth for the ONE pending badge across the entire app:
-     * counts unresolved action bubbles plus any live blocked/error/done terminals not currently
-     * represented by an active (or already-handled-for-this-turn) bubble, avoiding double-counting.
-     */
-    val unifiedPendingCount: Int
-        get() {
-            val pendingMsgKeys = HashSet<String>()
-            var count = 0
-            for (m in messages) {
-                if (m.isActionPending) {
-                    count++
-                    pendingMsgKeys.add(m.globalKey)
-                }
-            }
-            val latestHandledTurnByKey = HashMap<String, Long>()
-            for (m in messages) {
-                if (m.role == DispatchRole.AGENT && (!m.isActionRequired || m.isResolved)) {
-                    val prev = latestHandledTurnByKey[m.globalKey] ?: -1L
-                    if (m.sourceTurn > prev) latestHandledTurnByKey[m.globalKey] = m.sourceTurn
-                }
-            }
-            for (t in terminals) {
-                if (!t.record.isLive) continue
-                val att = t.attention
-                if (att != EffectiveAttention.BLOCKED && att != EffectiveAttention.ERROR && att != EffectiveAttention.DONE) continue
-                if (t.globalKey in pendingMsgKeys) continue
-                val handledTurn = latestHandledTurnByKey[t.globalKey]
-                if (handledTurn != null && handledTurn >= t.record.turn) continue
-                count++
-            }
-            return count
-        }
+    val blockedCount: Int get() = inbox.blockedCount
 
-    val blockedCount: Int
-        get() = terminals.count { it.record.isLive && (it.attention == EffectiveAttention.BLOCKED || it.attention == EffectiveAttention.ERROR) }
+    val doneCount: Int get() = inbox.doneCount
 
     val workingCount: Int
         get() = terminals.count { it.record.isLive && it.attention == EffectiveAttention.WORKING }
-
-    val doneCount: Int
-        get() = terminals.count { it.record.isLive && it.attention == EffectiveAttention.DONE }
 
     val pinnedCount: Int
         get() = terminals.count { it.record.isLive && isTerminalPinned(it) }
@@ -263,4 +179,28 @@ data class AnywhereUiState(
                 }
             }
         }
+
+    /**
+     * Resolves the active 1v1 Timeline target:
+     * 1. Explicit [focusedTimelineKey] if still live
+     * 2. Top pending item from [inbox] (blocked -> done)
+     * 3. Most recent live terminal in [recentKeys]
+     * 4. Most active WORKING terminal -> known Agent terminal -> first live terminal
+     */
+    fun resolveFocusedTimelineTerminal(): UnifiedTerminal? {
+        val live = terminals.filter { it.record.isLive }
+        if (live.isEmpty()) return null
+        val byKey = live.associateBy { it.globalKey }
+        focusedTimelineKey?.let { key -> byKey[key]?.let { return it } }
+        inbox.items.firstOrNull()?.let { top ->
+            byKey[top.focusGlobalKey]?.let { return it }
+            byKey[top.globalKey]?.let { return it }
+        }
+        for (rk in recentKeys) {
+            byKey[rk]?.let { return it }
+        }
+        return live.firstOrNull { it.attention == EffectiveAttention.WORKING }
+            ?: live.firstOrNull { it.record.isAgent }
+            ?: live.first()
+    }
 }

@@ -99,6 +99,7 @@ data class AppPrefsDto(
     val lastUpdateCheckMs: Long = 0L,
     val timelinePins: Map<String, String> = emptyMap(),
     val timelineBriefCache: Map<String, StoredSessionBriefDto> = emptyMap(),
+    val dismissedDoneTurns: Map<String, Long> = emptyMap(),
 )
 
 class HostStore(context: Context) {

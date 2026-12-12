@@ -5,6 +5,7 @@ import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
 import dev.anywhere.app.BuildConfig
+import dev.anywhere.app.data.timeline.InboxTracker
 import dev.anywhere.app.data.timeline.TerminalTimelineUi
 import dev.anywhere.app.data.timeline.TimelineBrief
 import dev.anywhere.app.data.timeline.TimelineEngine
@@ -19,7 +20,6 @@ import dev.anywhere.core.protocol.EffectiveAttention
 import dev.anywhere.core.protocol.MachineInfo
 import dev.anywhere.core.protocol.StatusTransition
 import dev.anywhere.core.protocol.StreamEvent
-import dev.anywhere.core.protocol.TerminalRecord
 import dev.anywhere.core.protocol.WireLimits
 import dev.anywhere.core.ssh.IpHostConfig
 import dev.anywhere.core.vt.SpecialKey
@@ -63,8 +63,11 @@ class AnywhereRepository(private val appContext: Context) {
 
     private val sessions = ConcurrentHashMap<String, HostSession>()
     private val sessionCollectorJobs = ConcurrentHashMap<String, Job>()
-    private val seenEventKeys = ConcurrentHashMap.newKeySet<String>()
-    private val msgSeq = AtomicLong(1L)
+    private val undoSeq = AtomicLong(1L)
+
+    // Authoritative Global Notification Inbox reducer & persisted per-incarnation dismissals
+    private val inboxTracker = InboxTracker()
+    private val dismissedDoneTurns = ConcurrentHashMap<String, Long>()
 
     // Remote AI summary model registry & card summary scheduler
     private data class CachedCardSummary(
@@ -75,11 +78,9 @@ class AnywhereRepository(private val appContext: Context) {
 
     private val modelsByHost = ConcurrentHashMap<String, List<RemoteModelOption>>()
     private val activeModelScans = AtomicLong(0L)
-    private val draftingAgentsById = ConcurrentHashMap<String, String>()
     private val cardSummaryCache = ConcurrentHashMap<String, CachedCardSummary>()
     private val inFlightCardKeys = ConcurrentHashMap.newKeySet<String>()
     private val cardSummaryGate = Semaphore(2)
-    private val dispatchSummaryGate = Semaphore(2)
     private val neighborProbeGate = Semaphore(3)
     private val persistMutex = Mutex()
 
@@ -89,12 +90,13 @@ class AnywhereRepository(private val appContext: Context) {
     private val timelineAiCooldownMs = ConcurrentHashMap<String, Long>()
     private val inFlightTimelineKeys = ConcurrentHashMap.newKeySet<String>()
 
-    // 8-second Undo buffer for explicit Dispatch check-off actions
+    // 8-second Undo buffer for explicit Inbox `✓` check-off actions
     private data class UndoRecord(
         val banner: UndoDismissBanner,
-        val affectedMessageIds: List<String>,
         val hostId: String,
         val address: String,
+        val turn: Long,
+        val prevDismissedTurn: Long?,
         val prevSeenLabel: String?,
         val hadReportedTerminal: Boolean,
     )
@@ -163,6 +165,7 @@ class AnywhereRepository(private val appContext: Context) {
         lastUpdateCheckMs = prefs.lastUpdateCheckMs
         timelinePins.putAll(prefs.timelinePins)
         timelineBriefCache.putAll(prefs.timelineBriefCache)
+        dismissedDoneTurns.putAll(prefs.dismissedDoneTurns)
         _state.update {
             it.copy(
                 darkTheme = prefs.darkTheme,
@@ -447,13 +450,13 @@ class AnywhereRepository(private val appContext: Context) {
         flashToast(msg)
     }
 
-    fun selectDispatchTarget(globalKey: String?) {
-        _state.update { s ->
-            val keepQuote = globalKey != null && s.replyQuote?.globalKey == globalKey
-            s.copy(
-                dispatchTargetKey = globalKey,
-                replyQuote = if (keepQuote) s.replyQuote else null,
-            )
+    fun focusTimelineTerminal(globalKey: String?, autoRefresh: Boolean = true) {
+        _state.update { it.copy(focusedTimelineKey = globalKey) }
+        if (globalKey != null) {
+            recordRecent(globalKey)
+            if (autoRefresh) {
+                refreshTerminalTimeline(globalKey, forceAiBrief = false)
+            }
         }
     }
 
@@ -552,6 +555,9 @@ class AnywhereRepository(private val appContext: Context) {
             timelineBriefCache = timelineBriefCache.entries
                 .sortedByDescending { it.value.updatedMs }
                 .take(MAX_TIMELINE_BRIEF_CACHE)
+                .associate { it.key to it.value },
+            dismissedDoneTurns = dismissedDoneTurns.entries
+                .take(MAX_DISMISSED_TURNS)
                 .associate { it.key to it.value },
         )
         scope.launch(Dispatchers.IO) {
@@ -836,7 +842,13 @@ class AnywhereRepository(private val appContext: Context) {
                                 updatedMs = System.currentTimeMillis(),
                             )
                             _state.update { s ->
-                                s.copy(cardSummaries = s.cardSummaries + (term.globalKey to res.summary))
+                                val nextCards = s.cardSummaries + (term.globalKey to res.summary)
+                                val nextInbox = inboxTracker.reconcile(
+                                    terminals = s.terminals,
+                                    cardSummaries = nextCards,
+                                    dismissedTurns = dismissedDoneTurns,
+                                )
+                                s.copy(cardSummaries = nextCards, inbox = nextInbox)
                             }
                         }
                     }
@@ -866,9 +878,6 @@ class AnywhereRepository(private val appContext: Context) {
                 )
                 modelsByHost[hostId] = found
                 publishDiscoveredModels()
-                // Cold-start / reconnect hydration: surface any already-waiting (blocked/error/done)
-                // terminals straight into Central Dispatch with AI summaries!
-                hydratePendingTerminalsForHost(hostId, hostLabel, client)
                 if (found.isNotEmpty()) {
                     ensureRadarSummaries(force = false)
                 }
@@ -922,11 +931,6 @@ class AnywhereRepository(private val appContext: Context) {
         return client to picked
     }
 
-    private fun publishDraftingAgents() {
-        val names = draftingAgentsById.values.distinct()
-        _state.update { it.copy(draftingAgents = names) }
-    }
-
     // ---- State Aggregation ----
 
     private fun rebuildSnapshot() {
@@ -965,28 +969,12 @@ class AnywhereRepository(private val appContext: Context) {
         _state.update { cur ->
             val liveByKey = unified.associateBy { it.globalKey }
 
-            // Reverse cross-device sync (Desktop -> Phone):
-            // If an agent was handled on Mac (`herdr.seen >= sourceTurn` -> IDLE) or resumed WORKING,
-            // auto-resolve its pending bubbles seamlessly so mobile never shows stale phantom alerts!
-            val syncedMessages = cur.messages.map { m ->
-                if (m.role != DispatchRole.AGENT || m.isResolved) {
-                    m
-                } else {
-                    val live = liveByKey[m.globalKey]
-                    val att = live?.attention
-                    val seenTurn = live?.record?.labels?.get("herdr.seen")?.toLongOrNull()
-                    val resumedWorking = att == EffectiveAttention.WORKING
-                    val markedSeenOnOtherDevice = !m.manuallyReopened &&
-                        att == EffectiveAttention.IDLE &&
-                        seenTurn != null &&
-                        seenTurn >= m.sourceTurn
-                    if (resumedWorking || markedSeenOnOtherDevice) {
-                        m.copy(isResolved = true)
-                    } else {
-                        m
-                    }
-                }
-            }
+            // Reconcile Global Notification Inbox (root terminals, blocked sub-agent rollups, latched done)
+            val nextInbox = inboxTracker.reconcile(
+                terminals = unified,
+                cardSummaries = cur.cardSummaries,
+                dismissedTurns = dismissedDoneTurns,
+            )
 
             // Reconcile optimistic Pin overrides once herdr-core echoes back matching label state
             val cleanedPins = if (cur.optimisticPins.isEmpty()) {
@@ -997,6 +985,8 @@ class AnywhereRepository(private val appContext: Context) {
                     live != null && live.record.isPinned != desired
                 }
             }
+
+            val nextFocusedKey = cur.focusedTimelineKey?.takeIf { it in liveByKey }
 
             val updatedActive = cur.activeTerminal?.let { act ->
                 val hostSnap = allHosts.find { it.config.id == act.hostId }
@@ -1030,7 +1020,8 @@ class AnywhereRepository(private val appContext: Context) {
             cur.copy(
                 hosts = allHosts,
                 terminals = unified,
-                messages = syncedMessages,
+                inbox = nextInbox,
+                focusedTimelineKey = nextFocusedKey,
                 optimisticPins = cleanedPins,
                 activeTerminal = updatedActive,
             )
@@ -1049,7 +1040,7 @@ class AnywhereRepository(private val appContext: Context) {
             context = appContext,
             onlineCount = liveOnline,
             reconnectingCount = activeReconnecting,
-            pendingCount = snap.unifiedPendingCount,
+            pendingCount = snap.pendingCount,
             allowStartForeground = appEnteredForeground,
         )
     }
@@ -1070,265 +1061,91 @@ class AnywhereRepository(private val appContext: Context) {
         return map
     }
 
-    // ---- Central Dispatch (Telegram-Grade Group Chat State Machine) ----
+    // ---- Status Transition Hooks & Global Inbox Actions ----
 
     private fun handleStatusTransition(
         hostId: String,
-        hostLabel: String,
+        @Suppress("UNUSED_PARAMETER") hostLabel: String,
         transition: StatusTransition,
-        client: CoreClient,
+        @Suppress("UNUSED_PARAMETER") client: CoreClient,
     ) {
         val rec = transition.current
         if (!rec.isLive) return
         val attention = rec.effectiveAttention()
         val globalKey = "$hostId::${rec.address}"
 
-        // If an agent resumed working in its terminal, any prior pending bubbles from it are naturally resolved!
-        if (attention == EffectiveAttention.WORKING) {
-            _state.update { s ->
-                s.copy(
-                    messages = s.messages.map { m ->
-                        if (m.role == DispatchRole.AGENT && m.globalKey == globalKey && !m.isResolved) {
-                            m.copy(isResolved = true)
-                        } else {
-                            m
-                        }
-                    },
-                )
-            }
-            return
-        }
-
-        if (attention != EffectiveAttention.BLOCKED &&
-            attention != EffectiveAttention.ERROR &&
-            attention != EffectiveAttention.DONE
+        if (attention == EffectiveAttention.BLOCKED ||
+            attention == EffectiveAttention.ERROR ||
+            attention == EffectiveAttention.DONE ||
+            attention == EffectiveAttention.WORKING
         ) {
-            return
-        }
-
-        enqueueAgentReport(hostId, hostLabel, rec, client)
-    }
-
-    private fun hydratePendingTerminalsForHost(hostId: String, hostLabel: String, client: CoreClient) {
-        val snap = sessions[hostId]?.snapshot?.value ?: return
-        val pending = snap.terminals
-            .filter { rec ->
-                rec.isLive && when (rec.effectiveAttention()) {
-                    EffectiveAttention.BLOCKED, EffectiveAttention.ERROR, EffectiveAttention.DONE -> true
-                    else -> false
-                }
-            }
-            .sortedBy { it.lastActivityMs } // oldest -> newest so latest waits at the foot of chat
-        for (rec in pending) {
-            enqueueAgentReport(hostId, hostLabel, rec, client)
-        }
-    }
-
-    private fun enqueueAgentReport(
-        hostId: String,
-        hostLabel: String,
-        rec: TerminalRecord,
-        client: CoreClient,
-    ) {
-        val attention = rec.effectiveAttention()
-        val globalKey = "$hostId::${rec.address}"
-        val word = rec.status?.state ?: attention.name.lowercase()
-        val dedupKey = "$globalKey::${rec.turn}::$word"
-        if (!seenEventKeys.add(dedupKey)) return
-
-        val draftId = "draft-${msgSeq.getAndIncrement()}"
-        draftingAgentsById[draftId] = rec.displayTitle
-        publishDraftingAgents()
-
-        scope.launch(Dispatchers.IO) {
-            try {
-                dispatchSummaryGate.withPermit {
-                    // Pull 40 clean lines for AI summary + 16-line collapsible `原屏`
-                    val screenText = runCatching { client.readTerminal(rec.address, lines = 40).text }.getOrNull()
-                    val cleanedLines = cleanScreenLines(screenText)
-                    val isBlocked = attention == EffectiveAttention.BLOCKED || attention == EffectiveAttention.ERROR
-
-                    // Summary-First Delivery: wait for remote AI summary on model-owning host before notifying chat
-                    val summaryPair = resolveLiveSummaryModel()
-                    val aiResult = if (summaryPair != null && cleanedLines.isNotEmpty()) {
-                        SummaryEngine.summarize(
-                            client = summaryPair.first,
-                            model = summaryPair.second,
-                            status = word,
-                            title = rec.displayTitle,
-                            screen = cleanedLines.takeLast(40).joinToString("\n"),
-                            mode = SummaryMode.CHAT,
-                        )
-                    } else {
-                        null
-                    }
-
-                    // If the agent already resumed working or was marked seen on another device while summarizing, skip phantom alert!
-                    val latestTerm = _state.value.terminals.find { it.globalKey == globalKey }
-                    val latestAttention = latestTerm?.attention
-                    if (latestAttention == EffectiveAttention.WORKING || latestAttention == EffectiveAttention.IDLE) {
-                        return@withPermit
-                    }
-
-                    val reportText = aiResult?.takeIf { it.isSuccess }?.summary
-                        ?: buildConciseReport(rec, cleanedLines, word)
-                    // Hard safety floor: blocked/error is ALWAYS action-required; AI [FYI] only trusted on clean done
-                    val isAction = when {
-                        isBlocked -> true
-                        aiResult != null && aiResult.isSuccess -> aiResult.kind != ChatSummaryKind.FYI
-                        else -> !looksPureFyi(reportText)
-                    }
-
-                    val msg = DispatchMessage(
-                        id = "ag-${msgSeq.getAndIncrement()}-${System.currentTimeMillis()}",
-                        role = DispatchRole.AGENT,
-                        hostId = hostId,
-                        address = rec.address,
-                        globalKey = globalKey,
-                        senderName = rec.displayTitle,
-                        locationLabel = latestTerm?.locationLabel ?: listOfNotNull(rec.machinePrefix ?: hostLabel, rec.labels["where"]).joinToString(" · "),
-                        programName = rec.programName,
-                        text = reportText,
-                        statusWord = word,
-                        blockKind = rec.status?.kind,
-                        isActionRequired = isAction,
-                        isResolved = false,
-                        sourceTurn = rec.turn,
-                        createdMs = System.currentTimeMillis(),
-                        screenPreview = cleanedLines.takeLast(16).joinToString("\n").takeIf { it.isNotBlank() },
-                    )
-                    _state.update { s ->
-                        s.copy(messages = (s.messages + msg).takeLast(MAX_MESSAGES))
-                    }
-                    recordRecent(globalKey)
-                    rebuildSnapshot()
-                    ensureRadarSummaries(force = false)
-                }
-            } finally {
-                draftingAgentsById.remove(draftId)
-                publishDraftingAgents()
+            ensureRadarSummaries(force = false)
+            val focusedKey = _state.value.resolveFocusedTimelineTerminal()?.globalKey
+            if (focusedKey == globalKey) {
+                refreshTerminalTimeline(globalKey, forceAiBrief = false)
             }
         }
-    }
-
-    fun setReplyQuote(msg: DispatchMessage?) {
-        _state.update {
-            it.copy(
-                dispatchTargetKey = msg?.globalKey,
-                replyQuote = msg?.let { m ->
-                    ReplyQuote(
-                        messageId = m.id,
-                        globalKey = m.globalKey,
-                        hostId = m.hostId,
-                        address = m.address,
-                        senderName = m.senderName,
-                        previewText = m.text.take(72),
-                    )
-                },
-            )
-        }
-    }
-
-    fun toggleMessageResolved(messageId: String) {
-        val target = _state.value.messages.find { it.id == messageId && it.role == DispatchRole.AGENT } ?: return
-        val nextResolved = !target.isResolved
-        val term = _state.value.terminals.find { it.globalKey == target.globalKey }
-        val prevSeen = term?.record?.labels?.get("herdr.seen")
-        _state.update { s ->
-            s.copy(
-                messages = s.messages.map { m ->
-                    if (m.id == messageId && m.role == DispatchRole.AGENT) {
-                        m.copy(
-                            isResolved = nextResolved,
-                            resolvedByReply = false,
-                            manuallyReopened = !nextResolved,
-                        )
-                    } else {
-                        m
-                    }
-                },
-            )
-        }
-        // Sync cross-device `herdr.seen=<turn>` when user explicitly checks off on phone!
-        if (nextResolved) {
-            term?.let { markTerminalSeen(it) }
-            recordRecent(target.globalKey)
-            armUndoDismiss(
-                label = target.senderName,
-                globalKey = target.globalKey,
-                messageId = messageId,
-                affectedMessageIds = listOf(messageId),
-                hostId = target.hostId,
-                address = target.address,
-                prevSeenLabel = prevSeen,
-                hadReportedTerminal = term?.record?.reported == true,
-            )
-        }
-        rebuildSnapshot()
     }
 
     /**
-     * Resolves a pending terminal directly from the Live Focus Sheet:
-     * resolves any active Dispatch bubbles for it AND writes `herdr.seen=<turn>` back to `hc`.
+     * Explicitly marks a `done` terminal handled from the Timeline Stacked Notification Deck or Spaces:
+     * - Records local dismissal for this terminal incarnation + turn (persisted across restarts)
+     * - Writes `herdr.seen=<turn>` to `herdr-core` for cross-device parity
+     * - Arms an 8-second Undo banner so accidental taps are 100% reversible
      */
-    fun resolveTerminalPending(globalKey: String) {
-        val term = _state.value.terminals.find { it.globalKey == globalKey }
-        val affectedIds = _state.value.messages
-            .filter { it.role == DispatchRole.AGENT && it.globalKey == globalKey && !it.isResolved }
-            .map { it.id }
-        val prevSeen = term?.record?.labels?.get("herdr.seen")
-        _state.update { s ->
-            s.copy(
-                messages = s.messages.map { m ->
-                    if (m.role == DispatchRole.AGENT && m.globalKey == globalKey && !m.isResolved) {
-                        m.copy(isResolved = true, resolvedByReply = false, manuallyReopened = false)
-                    } else {
-                        m
-                    }
-                },
-            )
-        }
-        if (term != null) {
-            markTerminalSeen(term)
-            recordRecent(globalKey)
-            armUndoDismiss(
-                label = term.displayName,
-                globalKey = globalKey,
-                messageId = affectedIds.lastOrNull(),
-                affectedMessageIds = affectedIds,
-                hostId = term.hostId,
-                address = term.record.address,
-                prevSeenLabel = prevSeen,
-                hadReportedTerminal = term.record.reported,
-            )
-        }
+    fun dismissInboxDone(globalKey: String) {
+        val term = _state.value.terminals.find { it.globalKey == globalKey } ?: return
+        if (term.attention == EffectiveAttention.BLOCKED || term.attention == EffectiveAttention.ERROR) return
+        val dKey = InboxTracker.dismissalKey(globalKey, term.record)
+        val prevDismissed = dismissedDoneTurns[dKey]
+        val prevSeen = term.record.labels["herdr.seen"]
+
+        dismissedDoneTurns[dKey] = term.record.turn
+        inboxTracker.clearLatch(dKey)
+        markTerminalSeen(term)
+        recordRecent(globalKey)
+        persistPrefs()
+
+        armUndoDismiss(
+            label = term.displayName,
+            globalKey = globalKey,
+            dismissKey = dKey,
+            hostId = term.hostId,
+            address = term.record.address,
+            turn = term.record.turn,
+            prevDismissedTurn = prevDismissed,
+            prevSeenLabel = prevSeen,
+            hadReportedTerminal = term.record.reported,
+        )
         rebuildSnapshot()
     }
 
     private fun armUndoDismiss(
         label: String,
         globalKey: String,
-        messageId: String?,
-        affectedMessageIds: List<String>,
+        dismissKey: String,
         hostId: String,
         address: String,
+        turn: Long,
+        prevDismissedTurn: Long?,
         prevSeenLabel: String?,
         hadReportedTerminal: Boolean,
     ) {
         undoExpiryJob?.cancel()
-        val id = "undo-${msgSeq.getAndIncrement()}"
+        val id = "undo-${undoSeq.getAndIncrement()}"
         val banner = UndoDismissBanner(
             id = id,
             label = label,
             globalKey = globalKey,
-            messageId = messageId,
+            dismissKey = dismissKey,
             expiresAtMs = System.currentTimeMillis() + UNDO_DISMISS_WINDOW_MS,
         )
         lastUndoRecord = UndoRecord(
             banner = banner,
-            affectedMessageIds = affectedMessageIds,
             hostId = hostId,
             address = address,
+            turn = turn,
+            prevDismissedTurn = prevDismissedTurn,
             prevSeenLabel = prevSeenLabel,
             hadReportedTerminal = hadReportedTerminal,
         )
@@ -1351,23 +1168,21 @@ class AnywhereRepository(private val appContext: Context) {
             return
         }
         lastUndoRecord = null
-        val restoreIds = rec.affectedMessageIds.toSet()
-        _state.update { s ->
-            s.copy(
-                pendingUndoDismiss = null,
-                messages = if (restoreIds.isNotEmpty()) {
-                    s.messages.map { m ->
-                        if (m.id in restoreIds && m.role == DispatchRole.AGENT) {
-                            m.copy(isResolved = false, resolvedByReply = false, manuallyReopened = true)
-                        } else {
-                            m
-                        }
-                    }
-                } else {
-                    s.messages
-                },
-            )
+        _state.update { it.copy(pendingUndoDismiss = null) }
+
+        // Never resurrect a dismissal if the terminal has already exited or moved to a newer turn
+        val live = _state.value.terminals.find { it.globalKey == rec.banner.globalKey && it.record.isLive }
+        if (live == null || live.record.turn > rec.turn) {
+            return
         }
+
+        if (rec.prevDismissedTurn != null) {
+            dismissedDoneTurns[rec.banner.dismissKey] = rec.prevDismissedTurn
+        } else {
+            dismissedDoneTurns.remove(rec.banner.dismissKey)
+        }
+        persistPrefs()
+
         if (rec.hadReportedTerminal) {
             scope.launch(Dispatchers.IO) {
                 val client = sessions[rec.hostId]?.currentClient() ?: return@launch
@@ -1404,159 +1219,13 @@ class AnywhereRepository(private val appContext: Context) {
         }
     }
 
-    fun promoteFyiToAction(messageId: String) {
-        _state.update { s ->
-            s.copy(
-                messages = s.messages.map { m ->
-                    if (m.id == messageId && m.role == DispatchRole.AGENT) {
-                        m.copy(isActionRequired = true, isResolved = false)
-                    } else {
-                        m
-                    }
-                },
-            )
-        }
-        rebuildSnapshot()
-    }
-
-    /** Pure browsing: expanding `原屏` NEVER alters message pending/resolved state! */
-    fun toggleScreenPreview(messageId: String) {
-        val target = _state.value.messages.find { it.id == messageId } ?: return
-        val nextExpanded = !target.screenExpanded
-        val needFetch = nextExpanded && target.screenPreview.isNullOrBlank()
-        _state.update { s ->
-            s.copy(
-                messages = s.messages.map { m ->
-                    if (m.id == messageId) m.copy(screenExpanded = nextExpanded, screenLoading = needFetch) else m
-                },
-            )
-        }
-        if (needFetch) {
-            scope.launch(Dispatchers.IO) {
-                val client = sessions[target.hostId]?.currentClient()
-                val text = if (client != null) {
-                    runCatching { client.readTerminal(target.address, lines = 16).text }
-                        .map { cleanScreenLines(it).takeLast(16).joinToString("\n") }
-                        .getOrElse { "(读取失败: ${it.message})" }
-                } else {
-                    "(节点未连接)"
-                }
-                _state.update { s ->
-                    s.copy(
-                        messages = s.messages.map { m ->
-                            if (m.id == messageId) {
-                                m.copy(screenPreview = text.ifBlank { "(无屏幕输出)" }, screenLoading = false)
-                            } else {
-                                m
-                            }
-                        },
-                    )
-                }
-            }
-        }
-    }
-
-    fun clearMessages() {
-        _state.update { it.copy(messages = emptyList(), replyQuote = null) }
-        rebuildSnapshot()
-    }
-
-    /**
-     * 0ms optimistic `@Agent` dispatch reply:
-     * - Immediately appends user bubble and marks target's pending bubbles as resolved
-     * - Sends at-most-once via `terminal.send` (force=true when blocked)
-     * - Cleanly rolls back resolution state on delivery failure
-     */
-    fun sendDispatchReply(target: UnifiedTerminal, rawBody: String) {
-        val body = rawBody.trim()
-        if (body.isEmpty()) return
-        val quote = _state.value.replyQuote
-        val userMsgId = "usr-${msgSeq.getAndIncrement()}-${System.currentTimeMillis()}"
-
-        // Snapshot prior resolved states for clean failure rollback
-        val rollbackMap = _state.value.messages
-            .filter { it.role == DispatchRole.AGENT && it.globalKey == target.globalKey && !it.isResolved }
-            .associate { it.id to (it.isResolved to it.resolvedByReply) }
-
-        val userMsg = DispatchMessage(
-            id = userMsgId,
-            role = DispatchRole.USER,
-            hostId = target.hostId,
-            address = target.record.address,
-            globalKey = target.globalKey,
-            senderName = "我",
-            locationLabel = "",
-            programName = "user",
-            text = body,
-            quoteName = quote?.senderName,
-            quoteText = quote?.previewText,
-            deliveryState = DeliveryState.SENDING,
-            targetNames = listOf(target.displayName),
-            createdMs = System.currentTimeMillis(),
-        )
-
-        _state.update { s ->
-            val resolvedMsgs = s.messages.map { m ->
-                if (m.id in rollbackMap || (quote != null && m.id == quote.messageId)) {
-                    m.copy(isResolved = true, resolvedByReply = true)
-                } else {
-                    m
-                }
-            }
-            s.copy(
-                messages = (resolvedMsgs + userMsg).takeLast(MAX_MESSAGES),
-                replyQuote = null,
-            )
-        }
-        recordRecent(target.globalKey)
-
-        scope.launch(Dispatchers.IO) {
-            val client = sessions[target.hostId]?.currentClient()
-            val sendRes = if (client == null) {
-                Result.failure(IllegalStateException("节点未连接"))
-            } else {
-                val force = target.attention == EffectiveAttention.BLOCKED || target.attention == EffectiveAttention.ERROR
-                runCatching { client.sendText(target.record.address, body, force = force) }
-            }
-
-            if (sendRes.isSuccess) {
-                // Replying means handled: sync `herdr.seen=<turn>` across desktop & phone!
-                markTerminalSeen(target)
-                _state.update { s ->
-                    s.copy(
-                        messages = s.messages.map { m ->
-                            if (m.id == userMsgId) m.copy(deliveryState = DeliveryState.SENT) else m
-                        },
-                    )
-                }
-            } else {
-                val errMsg = sendRes.exceptionOrNull()?.message ?: "发送失败"
-                _state.update { s ->
-                    s.copy(
-                        messages = s.messages.map { m ->
-                            when {
-                                m.id == userMsgId -> m.copy(deliveryState = DeliveryState.FAILED, errorText = errMsg)
-                                m.id in rollbackMap -> {
-                                    val (prevRes, prevRep) = rollbackMap.getValue(m.id)
-                                    m.copy(isResolved = prevRes, resolvedByReply = prevRep)
-                                }
-                                else -> m
-                            }
-                        },
-                    )
-                }
-                flashToast("发送失败：$errMsg")
-            }
-            rebuildSnapshot()
-        }
-    }
-
     // ---- Live 120Hz Interactive Terminal Controller ----
 
     fun openTerminal(globalKey: String, cols: Int = 60, rows: Int = 28) {
         val term = _state.value.terminals.find { it.globalKey == globalKey } ?: return
         detachActiveTerminal()
         recordRecent(globalKey)
+        _state.update { it.copy(focusedTimelineKey = globalKey) }
 
         val fitMode = _state.value.fitPhoneOnOpen
         val initCols = if (fitMode) cols.coerceIn(30, 200) else term.record.cols.coerceIn(40, 240)
@@ -2584,8 +2253,8 @@ class AnywhereRepository(private val appContext: Context) {
     }
 
     companion object {
-        private const val MAX_MESSAGES = 120
         private const val MAX_RADAR_SUMMARIES = 12
+        private const val MAX_DISMISSED_TURNS = 120
         private const val WORKING_SUMMARY_COOLDOWN_MS = 25_000L
         private const val AUTO_UPDATE_INTERVAL_MS = 6L * 60L * 60L * 1000L
         private const val UNDO_DISMISS_WINDOW_MS = 8_000L
@@ -2617,25 +2286,6 @@ class AnywhereRepository(private val appContext: Context) {
                     val t = line.trim()
                     t.isNotEmpty() && !t.startsWith("[hc] incomplete:") && !Regex("^[─━═\\-_=·•\\s]{4,}$").matches(t)
                 }
-        }
-
-        private fun buildConciseReport(rec: TerminalRecord, lines: List<String>, word: String): String {
-            val msg = rec.status?.msg?.trim().orEmpty()
-            if (msg.isNotBlank()) return msg
-            val tail = lines.asReversed().firstOrNull { it.trim().length >= 4 }?.trim()
-            if (!tail.isNullOrBlank()) return if (tail.length > 110) "${tail.take(109)}…" else tail
-            return when (word.lowercase()) {
-                "blocked" -> if (rec.status?.kind == "permission") "等待你的权限审批" else "等待你的确认或输入"
-                "error" -> "执行出现异常，请检查终端"
-                else -> "本轮任务已完成"
-            }
-        }
-
-        private fun looksPureFyi(text: String): Boolean {
-            val t = text.lowercase()
-            val needsAction = listOf("?", "？", "等待", "审批", "确认", "失败", "error", "failed", "approve", "是否")
-                .any { it in t }
-            return !needsAction && (t.contains("巡检") || t.contains("已推送") || t.contains("无异常"))
         }
     }
 }

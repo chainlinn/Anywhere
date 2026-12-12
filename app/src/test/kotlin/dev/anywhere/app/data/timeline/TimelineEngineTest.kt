@@ -21,7 +21,7 @@ class TimelineEngineTest {
             stdout = stdout,
         )
         assertEquals("antigravity", ui.source)
-        assertEquals("AGY", ui.sourceBadge)
+        assertEquals("agy", ui.sourceBadge)
         assertEquals("exact", ui.binding)
         assertEquals(2, ui.turns.size)
         assertEquals("asked", ui.turns[1].kind)
@@ -82,5 +82,36 @@ class TimelineEngineTest {
         assertEquals("已完成全链路接线与单测", res.now)
         assertEquals("执行 R8 打包并签发版本", res.next)
         assertEquals("cpa/deepseek-flash", res.usedModelId)
+    }
+
+    @Test
+    fun buildReverseHeartbeatRowsPlacesNowAtTopAndInsertsWavyBreak() {
+        val base = 1_734_000_000_000L
+        val turns = listOf(
+            TimelineTurn(id = "1", role = "user", text = "first", tsMs = base, endTsMs = base),
+            TimelineTurn(id = "2", role = "agent", kind = "asked", text = "confirm?", tsMs = base + 12 * 60_000L, endTsMs = base + 12 * 60_000L),
+        )
+        val rows = TimelineEngine.buildReverseHeartbeatRows(
+            turns = turns,
+            targetStatus = "blocked",
+            startedAtMs = base,
+            nowMs = base + 13 * 60_000L,
+            zoneId = ZoneOffset.UTC,
+        )
+        assertTrue(rows[0] is HeartbeatRow.NowAnchor)
+        assertEquals(2, (rows[0] as HeartbeatRow.NowAnchor).turnsCount)
+        assertTrue(rows[1] is HeartbeatRow.Segment)
+        assertEquals(HeartbeatSegmentKind.BLOCKED, (rows[1] as HeartbeatRow.Segment).kind)
+        assertTrue(rows.any { it is HeartbeatRow.WavyBreak && it.label == "12m" })
+        val turnNodes = rows.filterIsInstance<HeartbeatRow.TurnNode>()
+        assertEquals(listOf("2", "1"), turnNodes.map { it.turn.id })
+    }
+
+    @Test
+    fun extractPlainScreenTailStripsAnsiAndDividerBars() {
+        val tail = TimelineEngine.extractPlainScreenTail(
+            rawScreen = "\u001B[32mBuilding...\u001B[0m\n──────────\n\u001B[1mReady on :8080\u001B[0m\n",
+        )
+        assertEquals("Ready on :8080", tail)
     }
 }

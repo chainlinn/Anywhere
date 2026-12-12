@@ -43,6 +43,55 @@ sealed interface TimelineDisplayRow {
     }
 }
 
+enum class HeartbeatSegmentKind {
+    IDLE,
+    WORKING,
+    BLOCKED,
+}
+
+/**
+ * Reverse-chronological (newest-at-top) Heartbeat Timeline rows matching Anytime's 1v1 panel:
+ * - Top `NowAnchor` with live status dot, session span, and turn count
+ * - Proportional semantic rail (`Segment`) OR wavy break (`WavyBreak`) when gap >= 5m
+ * - Inline `DayDivider` ("今天" / "昨天" / "MM-dd")
+ * - 3-column `TurnNode` (mono HH:mm | rail + hollow/solid/coral dot | content + expandable tools)
+ */
+sealed interface HeartbeatRow {
+    val key: String
+
+    data class NowAnchor(
+        override val key: String = "hb:now",
+        val nowMs: Long,
+        val spanSec: Int,
+        val turnsCount: Int,
+    ) : HeartbeatRow
+
+    data class Segment(
+        override val key: String,
+        val gapSec: Int,
+        val kind: HeartbeatSegmentKind,
+        val heightDp: Int,
+    ) : HeartbeatRow
+
+    data class WavyBreak(
+        override val key: String,
+        val gapSec: Int,
+        val label: String,
+    ) : HeartbeatRow
+
+    data class DayDivider(
+        override val key: String,
+        val label: String,
+    ) : HeartbeatRow
+
+    data class TurnNode(
+        val turn: TimelineTurn,
+        val isLast: Boolean,
+    ) : HeartbeatRow {
+        override val key: String get() = "hb:turn:${turn.id}"
+    }
+}
+
 /**
  * Zero-intrusion multi-agent transcript extractor & timeline builder.
  *
@@ -141,13 +190,23 @@ class TimelineEngine(
             )
         }
 
-        return parseTranscriptStdout(
+        var parsed = parseTranscriptStdout(
             globalKey = term.globalKey,
             stdout = execRes.stdout,
             stderr = execRes.stderr,
             previous = previous,
             pinnedPath = pinnedPath,
         )
+
+        // Plain shell fallback: read a tiny 30-line live tail ONLY for plain shells (never forge agent turns)
+        if (parsed.binding == "unsupported" && parsed.screenTail.isBlank()) {
+            val rawScreen = runCatching { client.readTerminal(rec.address, lines = 30).text }.getOrNull()
+            val tail = extractPlainScreenTail(rawScreen, rec.status?.msg.orEmpty())
+            if (tail.isNotBlank()) {
+                parsed = parsed.copy(screenTail = tail)
+            }
+        }
+        return parsed
     }
 
     companion object {
@@ -221,6 +280,7 @@ class TimelineEngine(
 
             val sessionTitle = root.str("sessionTitle").orEmpty()
             val model = root.str("model").orEmpty()
+            val startedAtMs = root.lng("startedAt") ?: 0L
             val updatedAtMs = root.lng("updatedAt") ?: System.currentTimeMillis()
             val activeToolObj = root["activeTool"] as? JsonObject
             val activeToolSummary = activeToolObj?.let { at ->
@@ -247,6 +307,8 @@ class TimelineEngine(
                         isAiDigest = false,
                         modelLabel = "",
                         episodeStartTsMs = b.lng("episodeStartTs") ?: 0L,
+                        episodeStartKnown = b.bool("episodeStartKnown") ?: true,
+                        focusSliced = b.bool("focusSliced") ?: false,
                     )
                 } else {
                     null
@@ -262,7 +324,11 @@ class TimelineEngine(
                 previous.turns.size == turns.size &&
                 previous.fileIdentity == fileIdentity
             val finalBrief = if (keepExistingAiBrief) {
-                previous?.brief?.copy(urgent = parsedBrief?.urgent ?: previous.brief.urgent)
+                previous?.brief?.copy(
+                    urgent = parsedBrief?.urgent ?: previous.brief.urgent,
+                    episodeStartKnown = parsedBrief?.episodeStartKnown ?: previous.brief.episodeStartKnown,
+                    focusSliced = parsedBrief?.focusSliced ?: previous.brief.focusSliced,
+                )
             } else {
                 parsedBrief
             }
@@ -279,6 +345,8 @@ class TimelineEngine(
                 isLoading = false,
                 isAiRefreshing = previous?.isAiRefreshing ?: false,
                 activeToolSummary = activeToolSummary,
+                screenTail = previous?.screenTail.orEmpty().takeIf { normalizedBinding == "unsupported" }.orEmpty(),
+                startedAtMs = startedAtMs,
                 brief = finalBrief,
                 turns = turns,
                 artifacts = artifacts,
@@ -505,14 +573,114 @@ class TimelineEngine(
                 s < 86400 -> {
                     val h = s / 3600
                     val m = (s % 3600) / 60
-                    if (m > 0) "${h}h ${m}m" else "${h}h"
+                    if (m > 0) "${h}h${m}m" else "${h}h"
                 }
                 else -> {
                     val d = s / 86400
                     val h = (s % 86400) / 3600
-                    if (h > 0) "${d}d ${h}h" else "${d}d"
+                    if (h > 0) "${d}d${h}h" else "${d}d"
                 }
             }
+        }
+
+        /**
+         * Builds the reverse-chronological (newest-at-top) Heartbeat Timeline rows:
+         * `NowAnchor` -> proportional semantic `Segment` / `WavyBreak` (>= 5m) -> `DayDivider` -> `TurnNode`.
+         */
+        fun buildReverseHeartbeatRows(
+            turns: List<TimelineTurn>,
+            targetStatus: String,
+            startedAtMs: Long = 0L,
+            idleThresholdSec: Int = 300,
+            nowMs: Long = System.currentTimeMillis(),
+            zoneId: ZoneId = ZoneId.systemDefault(),
+        ): List<HeartbeatRow> {
+            val rows = ArrayList<HeartbeatRow>(turns.size * 2 + 4)
+            val spanSec = if (startedAtMs > 0L && nowMs >= startedAtMs) ((nowMs - startedAtMs) / 1000L).toInt() else 0
+            rows.add(HeartbeatRow.NowAnchor(nowMs = nowMs, spanSec = spanSec, turnsCount = turns.size))
+            if (turns.isEmpty()) return rows
+
+            val today = Instant.ofEpochMilli(nowMs).atZone(zoneId).toLocalDate()
+            val yesterday = today.minusDays(1)
+            val desc = turns.asReversed()
+            var prevTs = nowMs
+            var lastDayLabel = ""
+
+            for ((idx, turn) in desc.withIndex()) {
+                val anchorTs = if (turn.endTsMs > 0L) turn.endTsMs else if (turn.tsMs > 0L) turn.tsMs else prevTs
+                val gapSec = if (prevTs > 0L && anchorTs > 0L) ((prevTs - anchorTs) / 1000L).toInt().coerceAtLeast(0) else 0
+
+                val segKind = if (idx == 0) {
+                    when {
+                        targetStatus == "blocked" || targetStatus == "error" || turn.kind == "asked" -> HeartbeatSegmentKind.BLOCKED
+                        targetStatus == "working" -> HeartbeatSegmentKind.WORKING
+                        else -> HeartbeatSegmentKind.IDLE
+                    }
+                } else {
+                    val newer = desc[idx - 1]
+                    when {
+                        turn.kind == "asked" || newer.errorsCount > 0 -> HeartbeatSegmentKind.BLOCKED
+                        newer.role == "agent" && (newer.durationSec >= 5 || newer.toolsCount > 0) -> HeartbeatSegmentKind.WORKING
+                        else -> HeartbeatSegmentKind.IDLE
+                    }
+                }
+
+                if (gapSec >= idleThresholdSec) {
+                    rows.add(
+                        HeartbeatRow.WavyBreak(
+                            key = "hb:wave:$idx:$gapSec",
+                            gapSec = gapSec,
+                            label = formatIdleDuration(gapSec),
+                        ),
+                    )
+                } else {
+                    val barH = (10f + (gapSec / 180f) * 14f).toInt().coerceIn(10, 24)
+                    rows.add(
+                        HeartbeatRow.Segment(
+                            key = "hb:seg:$idx:$gapSec",
+                            gapSec = gapSec,
+                            kind = segKind,
+                            heightDp = barH,
+                        ),
+                    )
+                }
+
+                val tsForDay = if (turn.tsMs > 0L) turn.tsMs else anchorTs
+                if (tsForDay > 0L) {
+                    val date = Instant.ofEpochMilli(tsForDay).atZone(zoneId).toLocalDate()
+                    val dayLabel = when (date) {
+                        today -> "今天"
+                        yesterday -> "昨天"
+                        else -> date.format(DAY_FMT)
+                    }
+                    if (dayLabel != lastDayLabel) {
+                        lastDayLabel = dayLabel
+                        rows.add(HeartbeatRow.DayDivider(key = "hb:day:$date", label = dayLabel))
+                    }
+                }
+
+                rows.add(HeartbeatRow.TurnNode(turn = turn, isLast = idx == desc.lastIndex))
+                prevTs = if (turn.tsMs > 0L) turn.tsMs else anchorTs
+            }
+            return rows
+        }
+
+        fun extractPlainScreenTail(rawScreen: String?, fallback: String = ""): String {
+            if (!rawScreen.isNullOrBlank()) {
+                val cleaned = rawScreen
+                    .replace(Regex("\u001B\\][^\u0007\u001B]*(?:\u0007|\u001B\\\\)"), "")
+                    .replace(Regex("\u001B\\[[0-?]*[ -/]*[@-~]"), "")
+                    .replace("\r", "")
+                    .lineSequence()
+                    .map { it.trim() }
+                    .filter { it.length >= 2 && !it.startsWith("[hc] incomplete:") && !Regex("^[─━═\\-_=·•\\s]{4,}$").matches(it) }
+                    .lastOrNull()
+                if (!cleaned.isNullOrBlank()) {
+                    return if (cleaned.length > 130) "${cleaned.take(129)}…" else cleaned
+                }
+            }
+            val fb = fallback.trim()
+            return if (fb.length > 130) "${fb.take(129)}…" else fb
         }
 
         fun formatBindingLabel(binding: String, reason: String = ""): String = when (binding) {

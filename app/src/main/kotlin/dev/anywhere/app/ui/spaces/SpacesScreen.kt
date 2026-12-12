@@ -43,7 +43,6 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.rounded.Reply
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Check
@@ -260,9 +259,9 @@ fun SpacesScreen(
     onOpenHostKeyPrompt: (PendingHostKeyPrompt) -> Unit,
     onOpenTerminal: (String) -> Unit,
     onSpawnShell: (hostId: String, onMachine: String?, cwd: String?) -> Unit,
-    onReplyToTerminal: (UnifiedTerminal) -> Unit,
+    onInspectTimeline: (UnifiedTerminal) -> Unit,
     onTogglePinTerminal: (String) -> Unit,
-    onResolveTerminalPending: (String) -> Unit,
+    onDismissDone: (String) -> Unit,
     onInterruptTerminal: (String) -> Unit,
     onKillTerminal: (String) -> Unit,
     onSetMachineKind: (nodeId: String, kind: String?) -> Unit,
@@ -1022,10 +1021,10 @@ fun SpacesScreen(
                     confirmKillKey = null
                     onOpenTerminal(term.globalKey)
                 }
-                SheetActionRow(Icons.AutoMirrored.Rounded.Reply, "@回复 / 前往「此刻」下达指令", c.accent) {
+                SheetDrawableActionRow(R.drawable.ic_timeline, "查看会话脉络", c.accent) {
                     actionTargetTerminal = null
                     confirmKillKey = null
-                    onReplyToTerminal(term)
+                    onInspectTimeline(term)
                 }
                 SheetActionRow(
                     Icons.Rounded.PushPin,
@@ -1038,7 +1037,7 @@ fun SpacesScreen(
                 }
                 if (isDone) {
                     SheetActionRow(Icons.Rounded.Check, "标记已处理（同步电脑）", c.done) {
-                        onResolveTerminalPending(term.globalKey)
+                        onDismissDone(term.globalKey)
                         actionTargetTerminal = null
                         confirmKillKey = null
                     }
@@ -2352,6 +2351,32 @@ private fun SheetActionRow(
         horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         Icon(icon, contentDescription = null, tint = tint.copy(alpha = 0.85f), modifier = Modifier.size(18.5.dp))
+        Text(label, color = tint, fontSize = 14.sp, fontWeight = FontWeight.Medium)
+    }
+}
+
+@Composable
+private fun SheetDrawableActionRow(
+    iconRes: Int,
+    label: String,
+    tint: Color,
+    onClick: () -> Unit,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(10.dp))
+            .clickable { onClick() }
+            .padding(horizontal = 8.dp, vertical = 11.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Icon(
+            painter = painterResource(iconRes),
+            contentDescription = null,
+            tint = tint.copy(alpha = 0.85f),
+            modifier = Modifier.size(18.5.dp),
+        )
         Text(label, color = tint, fontSize = 14.sp, fontWeight = FontWeight.Medium)
     }
 }

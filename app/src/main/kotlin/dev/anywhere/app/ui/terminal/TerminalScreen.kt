@@ -1293,6 +1293,7 @@ fun TerminalScreen(
     ) {
         TerminalTimelineOverlay(
             terminalTitle = terminal.title,
+            targetStatus = terminal.statusWord ?: "idle",
             timeline = timelineState,
             hasAiModel = hasAiModel,
             onClose = { timelineOpen = false },
