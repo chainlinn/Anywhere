@@ -77,6 +77,16 @@ data class MachineProfileDto(
 }
 
 @Serializable
+data class StoredSessionBriefDto(
+    val goal: String = "",
+    val now: String = "",
+    val next: String = "",
+    val usedModelId: String = "",
+    val signature: String = "",
+    val updatedMs: Long = 0L,
+)
+
+@Serializable
 data class AppPrefsDto(
     val darkTheme: Boolean = true,
     val terminalFontSp: Float = 13f,
@@ -87,6 +97,8 @@ data class AppPrefsDto(
     val expandedSpaceIds: List<String> = emptyList(),
     val skippedUpdateVersion: String = "",
     val lastUpdateCheckMs: Long = 0L,
+    val timelinePins: Map<String, String> = emptyMap(),
+    val timelineBriefCache: Map<String, StoredSessionBriefDto> = emptyMap(),
 )
 
 class HostStore(context: Context) {

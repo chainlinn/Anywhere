@@ -1,6 +1,10 @@
 package dev.anywhere.app.data
 
 import androidx.compose.runtime.Immutable
+import dev.anywhere.app.data.timeline.TerminalTimelineUi
+import dev.anywhere.app.data.topology.NativePeerLink
+import dev.anywhere.app.data.topology.PeerHubCapability
+import dev.anywhere.app.data.topology.RemoteNeighborSnapshot
 import dev.anywhere.core.protocol.EffectiveAttention
 import dev.anywhere.core.protocol.HerdrLayoutDoc
 import dev.anywhere.core.protocol.MachineInfo
@@ -34,6 +38,7 @@ data class PendingHostKeyPrompt(
 data class HostRuntimeSnapshot(
     val config: IpHostConfig,
     val phase: HostConnectionPhase = HostConnectionPhase.IDLE,
+    val coreId: String = "",
     val coreName: String = "",
     val coreVersion: String = "",
     val rttMs: Long? = null,
@@ -134,6 +139,15 @@ data class ActiveTerminalUi(
 )
 
 @Immutable
+data class UndoDismissBanner(
+    val id: String,
+    val label: String,
+    val globalKey: String,
+    val messageId: String? = null,
+    val expiresAtMs: Long,
+)
+
+@Immutable
 data class AnywhereUiState(
     val hosts: List<HostRuntimeSnapshot> = emptyList(),
     val terminals: List<UnifiedTerminal> = emptyList(),
@@ -144,6 +158,11 @@ data class AnywhereUiState(
     val expandedMachineIds: Set<String> = emptySet(),
     val expandedSpaceIds: Set<String> = emptySet(),
     val probingRttKeys: Set<String> = emptySet(),
+    val peerCapabilityByHost: Map<String, PeerHubCapability> = emptyMap(),
+    val peerLinksByHost: Map<String, List<NativePeerLink>> = emptyMap(),
+    val neighborsByHost: Map<String, Map<String, RemoteNeighborSnapshot>> = emptyMap(),
+    val timelineByTerminal: Map<String, TerminalTimelineUi> = emptyMap(),
+    val pendingUndoDismiss: UndoDismissBanner? = null,
     val dispatchTargetKey: String? = null,
     val replyQuote: ReplyQuote? = null,
     val activeTerminal: ActiveTerminalUi? = null,
@@ -230,4 +249,18 @@ data class AnywhereUiState(
 
     val onlineHostCount: Int
         get() = hosts.count { it.phase == HostConnectionPhase.CONNECTED }
+
+    val activePeerLinkCount: Int
+        get() = peerLinksByHost.values.sumOf { list -> list.count { it.isLive } }
+
+    val hasExpiringPeerLink: Boolean
+        get() {
+            val now = System.currentTimeMillis()
+            return peerLinksByHost.values.any { list ->
+                list.any { link ->
+                    val rem = link.remainingSec(now)
+                    link.isLive && rem != null && rem <= 120L
+                }
+            }
+        }
 }

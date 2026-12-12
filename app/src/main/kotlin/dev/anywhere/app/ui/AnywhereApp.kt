@@ -65,6 +65,7 @@ import dev.anywhere.app.ui.spaces.SpacesScreen
 import dev.anywhere.app.ui.terminal.TerminalScreen
 import dev.anywhere.app.ui.theme.AnywhereTheme
 import dev.anywhere.app.ui.theme.LocalAnywhereColors
+import dev.anywhere.app.ui.topology.TopologyOverlayScreen
 import dev.anywhere.core.ssh.IpHostConfig
 import kotlinx.coroutines.delay
 
@@ -84,6 +85,7 @@ fun AnywhereApp(repository: AnywhereRepository) {
     var showQuickCreate by remember { mutableStateOf(false) }
     var showDeviceKeyDialog by remember { mutableStateOf(false) }
     var activeHostKeyPrompt by remember { mutableStateOf<PendingHostKeyPrompt?>(null) }
+    var topologyOverlayTarget by remember { mutableStateOf<Pair<String?, String?>?>(null) }
 
     val density = LocalDensity.current
     val focusManager = LocalFocusManager.current
@@ -170,6 +172,7 @@ fun AnywhereApp(repository: AnywhereRepository) {
                         onSendReply = { target, body -> repository.sendDispatchReply(target, body) },
                         onToggleResolved = { id -> repository.toggleMessageResolved(id) },
                         onResolveTerminalPending = { key -> repository.resolveTerminalPending(key) },
+                        onUndoDismiss = { repository.undoLastDismiss() },
                         onTogglePinTerminal = { key -> repository.togglePinTerminal(key) },
                         onPromoteFyi = { id -> repository.promoteFyiToAction(id) },
                         onToggleScreen = { id -> repository.toggleScreenPreview(id) },
@@ -220,11 +223,11 @@ fun AnywhereApp(repository: AnywhereRepository) {
                             onKillTerminal = { key -> repository.killTerminal(key) },
                             onSetMachineKind = { nodeId, kind -> repository.setMachineKindOverride(nodeId, kind) },
                             onToggleMachinePinned = { nodeId -> repository.toggleMachinePinned(nodeId) },
-                            onToggleMachineArchived = { nodeId -> repository.toggleMachineArchived(nodeId) },
                             onResetMachineProfile = { nodeId -> repository.resetMachineProfile(nodeId) },
                             onToggleMachineExpanded = { nodeId -> repository.toggleMachineExpanded(nodeId) },
                             onToggleSpaceExpanded = { spaceId, exp -> repository.toggleSpaceExpanded(spaceId, exp) },
                             onProbeMachineRtt = { hostId, machine -> repository.probeMachineRtt(hostId, machine) },
+                            onOpenTopology = { hid, nodeKey -> topologyOverlayTarget = hid to nodeKey },
                             onToggleTheme = { repository.toggleTheme() },
                             onOpenDeviceKey = { showDeviceKeyDialog = true },
                             onSelectSummaryModel = { key -> repository.selectSummaryModel(key) },
@@ -304,6 +307,43 @@ fun AnywhereApp(repository: AnywhereRepository) {
                             onInterrupt = { repository.interruptActiveTerminal() },
                             onKill = { repository.killTerminal(termToRender.globalKey) },
                             onShowToast = { msg -> repository.showToast(msg) },
+                            timelineState = state.timelineByTerminal[termToRender.globalKey],
+                            hasAiModel = state.activeSummaryModel != null,
+                            onOpenTimeline = { repository.refreshTerminalTimeline(termToRender.globalKey, forceAiBrief = false) },
+                            onRefreshTimeline = { forceAi -> repository.refreshTerminalTimeline(termToRender.globalKey, forceAiBrief = forceAi) },
+                            onPinTimelineSession = { path -> repository.pinTerminalTimelineSession(termToRender.globalKey, path) },
+                        )
+                    }
+                }
+            }
+
+            // Layer 2.5 (Spatial Topology Canvas Overlay): 120Hz Smoked-Glass HC Topology & Reverse Discovery
+            AnimatedVisibility(
+                visible = topologyOverlayTarget != null,
+                enter = fadeIn(tween(180)) + scaleIn(tween(200), initialScale = 0.96f),
+                exit = fadeOut(tween(150)),
+                modifier = Modifier
+                    .fillMaxSize()
+                    .zIndex(3.5f),
+            ) {
+                topologyOverlayTarget?.let { (initialHostId, preselectNodeKey) ->
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .background(c.background)
+                            .consumeBackgroundTouches(),
+                    ) {
+                        TopologyOverlayScreen(
+                            state = state,
+                            initialHostId = initialHostId,
+                            initialSelectedNodeKey = preselectNodeKey,
+                            onDismiss = { topologyOverlayTarget = null },
+                            onRefreshHost = { hostId, force -> repository.refreshTopologyHost(hostId, force) },
+                            onConnectPeer = { hostId, req, cb -> repository.connectPeerLink(hostId, req, cb) },
+                            onDisconnectPeer = { hostId, linkId, cb -> repository.disconnectPeerLink(hostId, linkId, cb) },
+                            onDisconnectAllPeers = { hostId, cb -> repository.disconnectAllPeerLinks(hostId, cb) },
+                            onRemoveExternalPeer = { hostId, ext, cb -> repository.removeExternalPeerLink(hostId, ext, cb) },
+                            onShowToast = { msg -> repository.showToast(msg) },
                         )
                     }
                 }
@@ -359,7 +399,7 @@ fun AnywhereApp(repository: AnywhereRepository) {
 
             // Non-blocking Apple Liquid Glass Update Pill (shown when a newer GitHub Release is detected)
             UpdateFloatingPill(
-                visible = state.showUpdateBanner && state.toastMessage == null && state.activeTerminal == null,
+                visible = state.showUpdateBanner && state.toastMessage == null && state.activeTerminal == null && topologyOverlayTarget == null,
                 tagLabel = state.updateState.activeManifest?.displayTag.orEmpty(),
                 onOpen = { repository.openUpdateDialog() },
                 onDismiss = { repository.dismissUpdateBanner() },

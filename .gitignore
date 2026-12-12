@@ -13,3 +13,5 @@ signing.properties
 .DS_Store
 captures/
 .cxx/
+__pycache__/
+*.pyc

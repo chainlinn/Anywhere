@@ -5,7 +5,14 @@ import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
 import dev.anywhere.app.BuildConfig
+import dev.anywhere.app.data.timeline.TerminalTimelineUi
+import dev.anywhere.app.data.timeline.TimelineBrief
+import dev.anywhere.app.data.timeline.TimelineEngine
+import dev.anywhere.app.data.topology.ConnectPeerRequest
+import dev.anywhere.app.data.topology.NativePeerEngine
+import dev.anywhere.app.data.topology.RemoteNeighborSnapshot
 import dev.anywhere.app.service.KeepAliveService
+import dev.anywhere.app.ui.topology.TopoExternalPeer
 import dev.anywhere.core.protocol.CoreClient
 import dev.anywhere.core.protocol.DisplayFacts
 import dev.anywhere.core.protocol.EffectiveAttention
@@ -51,6 +58,8 @@ class AnywhereRepository(private val appContext: Context) {
     private val store = HostStore(appContext)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private val deviceKey = store.getOrCreateDeviceKey()
+    private val peerEngine = NativePeerEngine(appContext)
+    private val timelineEngine = TimelineEngine(appContext)
 
     private val sessions = ConcurrentHashMap<String, HostSession>()
     private val sessionCollectorJobs = ConcurrentHashMap<String, Job>()
@@ -71,7 +80,27 @@ class AnywhereRepository(private val appContext: Context) {
     private val inFlightCardKeys = ConcurrentHashMap.newKeySet<String>()
     private val cardSummaryGate = Semaphore(2)
     private val dispatchSummaryGate = Semaphore(2)
+    private val neighborProbeGate = Semaphore(3)
     private val persistMutex = Mutex()
+
+    // Local-only timeline session pins & persistent AI session brief cache
+    private val timelinePins = ConcurrentHashMap<String, String>()
+    private val timelineBriefCache = ConcurrentHashMap<String, StoredSessionBriefDto>()
+    private val timelineAiCooldownMs = ConcurrentHashMap<String, Long>()
+    private val inFlightTimelineKeys = ConcurrentHashMap.newKeySet<String>()
+
+    // 8-second Undo buffer for explicit Dispatch check-off actions
+    private data class UndoRecord(
+        val banner: UndoDismissBanner,
+        val affectedMessageIds: List<String>,
+        val hostId: String,
+        val address: String,
+        val prevSeenLabel: String?,
+        val hadReportedTerminal: Boolean,
+    )
+    @Volatile
+    private var lastUndoRecord: UndoRecord? = null
+    private var undoExpiryJob: Job? = null
 
     @Volatile
     private var cachedHosts: List<IpHostConfig> = emptyList()
@@ -132,6 +161,8 @@ class AnywhereRepository(private val appContext: Context) {
         val savedHosts = store.loadHosts()
         cachedHosts = savedHosts
         lastUpdateCheckMs = prefs.lastUpdateCheckMs
+        timelinePins.putAll(prefs.timelinePins)
+        timelineBriefCache.putAll(prefs.timelineBriefCache)
         _state.update {
             it.copy(
                 darkTheme = prefs.darkTheme,
@@ -189,6 +220,14 @@ class AnywhereRepository(private val appContext: Context) {
         sessionCollectorJobs.remove(hostId)?.cancel()
         sessions.remove(hostId)?.stop()
         modelsByHost.remove(hostId)
+        _state.update { s ->
+            s.copy(
+                peerCapabilityByHost = s.peerCapabilityByHost - hostId,
+                peerLinksByHost = s.peerLinksByHost - hostId,
+                neighborsByHost = s.neighborsByHost - hostId,
+                timelineByTerminal = s.timelineByTerminal.filterKeys { !it.startsWith("$hostId::") },
+            )
+        }
         val updated = cachedHosts.filterNot { it.id == hostId }
         cachedHosts = updated
         persistHostsAsync(updated)
@@ -509,6 +548,11 @@ class AnywhereRepository(private val appContext: Context) {
             expandedSpaceIds = s.expandedSpaceIds.toList(),
             skippedUpdateVersion = s.skippedUpdateVersion,
             lastUpdateCheckMs = lastUpdateCheckMs,
+            timelinePins = timelinePins.entries.take(MAX_TIMELINE_PINS).associate { it.key to it.value },
+            timelineBriefCache = timelineBriefCache.entries
+                .sortedByDescending { it.value.updatedMs }
+                .take(MAX_TIMELINE_BRIEF_CACHE)
+                .associate { it.key to it.value },
         )
         scope.launch(Dispatchers.IO) {
             persistMutex.withLock {
@@ -828,6 +872,8 @@ class AnywhereRepository(private val appContext: Context) {
                 if (found.isNotEmpty()) {
                     ensureRadarSummaries(force = false)
                 }
+                // Silently inspect entry hub capability, existing reverse links (zero hub spawn), & 1st-hop neighbors
+                refreshTopologyHost(hostId, forceNeighbors = false)
             } finally {
                 endModelScan()
             }
@@ -1186,6 +1232,8 @@ class AnywhereRepository(private val appContext: Context) {
     fun toggleMessageResolved(messageId: String) {
         val target = _state.value.messages.find { it.id == messageId && it.role == DispatchRole.AGENT } ?: return
         val nextResolved = !target.isResolved
+        val term = _state.value.terminals.find { it.globalKey == target.globalKey }
+        val prevSeen = term?.record?.labels?.get("herdr.seen")
         _state.update { s ->
             s.copy(
                 messages = s.messages.map { m ->
@@ -1203,10 +1251,18 @@ class AnywhereRepository(private val appContext: Context) {
         }
         // Sync cross-device `herdr.seen=<turn>` when user explicitly checks off on phone!
         if (nextResolved) {
-            _state.value.terminals.find { it.globalKey == target.globalKey }?.let { term ->
-                markTerminalSeen(term)
-            }
+            term?.let { markTerminalSeen(it) }
             recordRecent(target.globalKey)
+            armUndoDismiss(
+                label = target.senderName,
+                globalKey = target.globalKey,
+                messageId = messageId,
+                affectedMessageIds = listOf(messageId),
+                hostId = target.hostId,
+                address = target.address,
+                prevSeenLabel = prevSeen,
+                hadReportedTerminal = term?.record?.reported == true,
+            )
         }
         rebuildSnapshot()
     }
@@ -1217,6 +1273,10 @@ class AnywhereRepository(private val appContext: Context) {
      */
     fun resolveTerminalPending(globalKey: String) {
         val term = _state.value.terminals.find { it.globalKey == globalKey }
+        val affectedIds = _state.value.messages
+            .filter { it.role == DispatchRole.AGENT && it.globalKey == globalKey && !it.isResolved }
+            .map { it.id }
+        val prevSeen = term?.record?.labels?.get("herdr.seen")
         _state.update { s ->
             s.copy(
                 messages = s.messages.map { m ->
@@ -1231,6 +1291,90 @@ class AnywhereRepository(private val appContext: Context) {
         if (term != null) {
             markTerminalSeen(term)
             recordRecent(globalKey)
+            armUndoDismiss(
+                label = term.displayName,
+                globalKey = globalKey,
+                messageId = affectedIds.lastOrNull(),
+                affectedMessageIds = affectedIds,
+                hostId = term.hostId,
+                address = term.record.address,
+                prevSeenLabel = prevSeen,
+                hadReportedTerminal = term.record.reported,
+            )
+        }
+        rebuildSnapshot()
+    }
+
+    private fun armUndoDismiss(
+        label: String,
+        globalKey: String,
+        messageId: String?,
+        affectedMessageIds: List<String>,
+        hostId: String,
+        address: String,
+        prevSeenLabel: String?,
+        hadReportedTerminal: Boolean,
+    ) {
+        undoExpiryJob?.cancel()
+        val id = "undo-${msgSeq.getAndIncrement()}"
+        val banner = UndoDismissBanner(
+            id = id,
+            label = label,
+            globalKey = globalKey,
+            messageId = messageId,
+            expiresAtMs = System.currentTimeMillis() + UNDO_DISMISS_WINDOW_MS,
+        )
+        lastUndoRecord = UndoRecord(
+            banner = banner,
+            affectedMessageIds = affectedMessageIds,
+            hostId = hostId,
+            address = address,
+            prevSeenLabel = prevSeenLabel,
+            hadReportedTerminal = hadReportedTerminal,
+        )
+        _state.update { it.copy(pendingUndoDismiss = banner) }
+        undoExpiryJob = scope.launch {
+            delay(UNDO_DISMISS_WINDOW_MS)
+            if (lastUndoRecord?.banner?.id == id) {
+                lastUndoRecord = null
+                _state.update { s ->
+                    if (s.pendingUndoDismiss?.id == id) s.copy(pendingUndoDismiss = null) else s
+                }
+            }
+        }
+    }
+
+    fun undoLastDismiss() {
+        undoExpiryJob?.cancel()
+        val rec = lastUndoRecord ?: run {
+            _state.update { it.copy(pendingUndoDismiss = null) }
+            return
+        }
+        lastUndoRecord = null
+        val restoreIds = rec.affectedMessageIds.toSet()
+        _state.update { s ->
+            s.copy(
+                pendingUndoDismiss = null,
+                messages = if (restoreIds.isNotEmpty()) {
+                    s.messages.map { m ->
+                        if (m.id in restoreIds && m.role == DispatchRole.AGENT) {
+                            m.copy(isResolved = false, resolvedByReply = false, manuallyReopened = true)
+                        } else {
+                            m
+                        }
+                    }
+                } else {
+                    s.messages
+                },
+            )
+        }
+        if (rec.hadReportedTerminal) {
+            scope.launch(Dispatchers.IO) {
+                val client = sessions[rec.hostId]?.currentClient() ?: return@launch
+                runCatching {
+                    client.setLabels(rec.address, mapOf("herdr.seen" to (rec.prevSeenLabel ?: "")))
+                }
+            }
         }
         rebuildSnapshot()
     }
@@ -2088,11 +2232,368 @@ class AnywhereRepository(private val appContext: Context) {
         }
     }
 
+    // ---- Pure-Native Reverse HC Peer Engine & 1st-Hop Neighbor Probing ----
+
+    fun refreshTopologyHost(hostId: String, forceNeighbors: Boolean = false) {
+        val session = sessions[hostId] ?: return
+        val client = session.currentClient() ?: return
+        if (client.isClosed) return
+
+        scope.launch(Dispatchers.IO) {
+            val snap = session.snapshot.value
+            val capJob = async { peerEngine.checkHubEligibility(client) }
+            val linksJob = async { peerEngine.listPeers(client) }
+            val cap = capJob.await()
+            val links = linksJob.await()
+
+            _state.update { s ->
+                s.copy(
+                    peerCapabilityByHost = s.peerCapabilityByHost + (hostId to cap),
+                    peerLinksByHost = s.peerLinksByHost + (hostId to links),
+                )
+            }
+
+            // Read-only 1st-hop neighbor probing across online machines (respecting 90s TTL unless forced)
+            val now = System.currentTimeMillis()
+            val existing = _state.value.neighborsByHost[hostId].orEmpty()
+            val toProbe = snap.machines
+                .filter { it.isConnected && it.name.isNotBlank() }
+                .filter { m ->
+                    if (forceNeighbors) return@filter true
+                    val prev = existing[m.name]
+                    prev == null || (now - prev.fetchedAtMs) >= NEIGHBOR_CACHE_TTL_MS
+                }
+            if (toProbe.isEmpty()) return@launch
+
+            val results: List<RemoteNeighborSnapshot> = coroutineScope {
+                toProbe.map { m ->
+                    async {
+                        neighborProbeGate.withPermit {
+                            peerEngine.probeMachineNeighbors(client, m.name)
+                        }
+                    }
+                }.awaitAll()
+            }
+            _state.update { s ->
+                val merged = LinkedHashMap<String, RemoteNeighborSnapshot>(s.neighborsByHost[hostId].orEmpty())
+                for (r in results) {
+                    merged[r.machineName] = r
+                }
+                s.copy(neighborsByHost = s.neighborsByHost + (hostId to merged))
+            }
+        }
+    }
+
+    fun connectPeerLink(
+        hostId: String,
+        request: ConnectPeerRequest,
+        onResult: (ok: Boolean, linkId: String?, msg: String) -> Unit,
+    ) {
+        val client = sessions[hostId]?.currentClient()
+        if (client == null || client.isClosed) {
+            onResult(false, null, "入口中枢未连接")
+            return
+        }
+        scope.launch(Dispatchers.IO) {
+            val res = peerEngine.connectPeer(client, request)
+            val refreshedLinks = peerEngine.listPeers(client)
+            val refreshedNeighbor = runCatching {
+                peerEngine.probeMachineNeighbors(client, request.consumer)
+            }.getOrNull()
+
+            _state.update { s ->
+                val nextNeighbors = if (refreshedNeighbor != null) {
+                    val map = LinkedHashMap<String, RemoteNeighborSnapshot>(s.neighborsByHost[hostId].orEmpty())
+                    map[request.consumer] = refreshedNeighbor
+                    s.neighborsByHost + (hostId to map)
+                } else {
+                    s.neighborsByHost
+                }
+                s.copy(
+                    peerLinksByHost = s.peerLinksByHost + (hostId to refreshedLinks),
+                    neighborsByHost = nextNeighbors,
+                )
+            }
+            val msg = if (res.ok) {
+                "已反向挂载 ${request.alias} 到 ${request.consumer}"
+            } else {
+                res.error ?: "反向挂载失败"
+            }
+            onResult(res.ok, res.link?.linkId, msg)
+        }
+    }
+
+    fun disconnectPeerLink(
+        hostId: String,
+        linkId: String,
+        onDone: (String) -> Unit,
+    ) {
+        val client = sessions[hostId]?.currentClient()
+        if (client == null || client.isClosed) {
+            onDone("入口中枢未连接")
+            return
+        }
+        val consumerName = _state.value.peerLinksByHost[hostId]?.find { it.linkId == linkId }?.consumer?.machine
+        scope.launch(Dispatchers.IO) {
+            val res = peerEngine.disconnectPeer(client, linkId)
+            val refreshedLinks = peerEngine.listPeers(client)
+            val refreshedNeighbor = consumerName?.let {
+                runCatching { peerEngine.probeMachineNeighbors(client, it) }.getOrNull()
+            }
+            _state.update { s ->
+                val nextNeighbors = if (consumerName != null && refreshedNeighbor != null) {
+                    val map = LinkedHashMap<String, RemoteNeighborSnapshot>(s.neighborsByHost[hostId].orEmpty())
+                    map[consumerName] = refreshedNeighbor
+                    s.neighborsByHost + (hostId to map)
+                } else {
+                    s.neighborsByHost
+                }
+                s.copy(
+                    peerLinksByHost = s.peerLinksByHost + (hostId to refreshedLinks),
+                    neighborsByHost = nextNeighbors,
+                )
+            }
+            onDone(if (res.ok) "已干净断开反向通道" else (res.error ?: "断开失败"))
+        }
+    }
+
+    fun disconnectAllPeerLinks(
+        hostId: String,
+        onDone: (String) -> Unit,
+    ) {
+        val client = sessions[hostId]?.currentClient()
+        if (client == null || client.isClosed) {
+            onDone("入口中枢未连接")
+            return
+        }
+        scope.launch(Dispatchers.IO) {
+            val res = peerEngine.disconnectAllPeers(client)
+            val refreshedLinks = peerEngine.listPeers(client)
+            _state.update { s ->
+                s.copy(peerLinksByHost = s.peerLinksByHost + (hostId to refreshedLinks))
+            }
+            refreshTopologyHost(hostId, forceNeighbors = true)
+            onDone(if (res.ok) "已断开全部本地发起的反向通道" else (res.error ?: "操作失败"))
+        }
+    }
+
+    fun removeExternalPeerLink(
+        hostId: String,
+        ext: TopoExternalPeer,
+        onDone: (ok: Boolean, msg: String) -> Unit,
+    ) {
+        val client = sessions[hostId]?.currentClient()
+        if (client == null || client.isClosed) {
+            onDone(false, "入口中枢未连接")
+            return
+        }
+        scope.launch(Dispatchers.IO) {
+            val res = peerEngine.removeExternalPeer(
+                client = client,
+                consumerMachine = ext.consumerMachine,
+                alias = ext.alias,
+                peerId = ext.peerId,
+                source = ext.source,
+            )
+            val refreshedNeighbor = runCatching {
+                peerEngine.probeMachineNeighbors(client, ext.consumerMachine)
+            }.getOrNull()
+            if (refreshedNeighbor != null) {
+                _state.update { s ->
+                    val map = LinkedHashMap<String, RemoteNeighborSnapshot>(s.neighborsByHost[hostId].orEmpty())
+                    map[ext.consumerMachine] = refreshedNeighbor
+                    s.copy(neighborsByHost = s.neighborsByHost + (hostId to map))
+                }
+            }
+            if (res.isSuccess) {
+                onDone(true, "已从 ${ext.consumerMachine} 移除临时挂载 ${ext.alias}")
+            } else {
+                onDone(false, res.exceptionOrNull()?.message ?: "移除失败")
+            }
+        }
+    }
+
+    // ---- Zero-Intrusion 1v1 Terminal Timeline (脉络) & Auto-Cached AI Session Brief ----
+
+    fun refreshTerminalTimeline(globalKey: String, forceAiBrief: Boolean = false) {
+        val term = _state.value.terminals.find { it.globalKey == globalKey } ?: return
+        val client = sessions[term.hostId]?.currentClient()
+        if (client == null || client.isClosed) {
+            _state.update { s ->
+                val cur = s.timelineByTerminal[globalKey] ?: TerminalTimelineUi(globalKey = globalKey)
+                s.copy(
+                    timelineByTerminal = s.timelineByTerminal + (
+                        globalKey to cur.copy(
+                            binding = if (cur.turns.isNotEmpty()) cur.binding else "error",
+                            isLoading = false,
+                            errorText = "设备当前离线",
+                        )
+                    ),
+                )
+            }
+            return
+        }
+
+        if (!forceAiBrief && !inFlightTimelineKeys.add(globalKey)) return
+
+        _state.update { s ->
+            val cur = s.timelineByTerminal[globalKey] ?: TerminalTimelineUi(globalKey = globalKey)
+            s.copy(
+                timelineByTerminal = s.timelineByTerminal + (
+                    globalKey to cur.copy(
+                        isLoading = !forceAiBrief,
+                        isAiRefreshing = forceAiBrief || cur.isAiRefreshing,
+                        errorText = null,
+                    )
+                ),
+            )
+        }
+
+        scope.launch(Dispatchers.IO) {
+            try {
+                val previous = _state.value.timelineByTerminal[globalKey]
+                val pinned = timelinePins[globalKey]
+                var extracted = timelineEngine.extractTimeline(
+                    client = client,
+                    term = term,
+                    pinnedPath = pinned,
+                    previous = previous,
+                )
+
+                // Check persistent AI brief cache for instant 0ms hydration when transcript hasn't changed
+                val cacheKey = buildBriefCacheKey(extracted)
+                val cachedDto = if (cacheKey != null) timelineBriefCache[cacheKey] else null
+                if (!forceAiBrief && cachedDto != null && extracted.brief != null) {
+                    extracted = extracted.copy(
+                        brief = extracted.brief.copy(
+                            goal = cachedDto.goal.ifBlank { extracted.brief.goal },
+                            now = cachedDto.now.ifBlank { extracted.brief.now },
+                            next = cachedDto.next.ifBlank { extracted.brief.next },
+                            isAiDigest = true,
+                            modelLabel = cachedDto.usedModelId,
+                        ),
+                    )
+                }
+
+                _state.update { s ->
+                    s.copy(timelineByTerminal = s.timelineByTerminal + (globalKey to extracted))
+                }
+
+                // Auto-upgrade brief via remote summary model (respecting cooldowns & cache)
+                val liveModel = resolveLiveSummaryModel()
+                val nowMs = System.currentTimeMillis()
+                val cooldownUntil = timelineAiCooldownMs[globalKey] ?: 0L
+                val needsAi = extracted.turns.isNotEmpty() &&
+                    extracted.brief != null &&
+                    (forceAiBrief || (!extracted.brief.isAiDigest && nowMs >= cooldownUntil))
+
+                if (liveModel != null && needsAi) {
+                    val (summaryClient, model) = liveModel
+                    _state.update { s ->
+                        val cur = s.timelineByTerminal[globalKey] ?: extracted
+                        s.copy(timelineByTerminal = s.timelineByTerminal + (globalKey to cur.copy(isAiRefreshing = true)))
+                    }
+                    val digestCtx = TimelineEngine.buildBriefDigestContext(extracted)
+                    val statusWord = term.record.status?.state ?: term.attention.name.lowercase()
+                    val aiRes = SummaryEngine.summarizeBrief(
+                        client = summaryClient,
+                        model = model,
+                        status = statusWord,
+                        title = extracted.sessionTitle.ifBlank { term.displayName },
+                        digestContext = digestCtx,
+                    )
+                    if (aiRes.isSuccess) {
+                        val nextBrief = (extracted.brief ?: TimelineBrief("", "", "")).copy(
+                            goal = aiRes.goal.ifBlank { extracted.brief?.goal.orEmpty() },
+                            now = aiRes.now.ifBlank { extracted.brief?.now.orEmpty() },
+                            next = aiRes.next.ifBlank { extracted.brief?.next.orEmpty() },
+                            isAiDigest = true,
+                            modelLabel = model.displayName,
+                        )
+                        if (cacheKey != null) {
+                            timelineBriefCache[cacheKey] = StoredSessionBriefDto(
+                                goal = nextBrief.goal,
+                                now = nextBrief.now,
+                                next = nextBrief.next,
+                                usedModelId = model.displayName,
+                                signature = cacheKey,
+                                updatedMs = System.currentTimeMillis(),
+                            )
+                            persistPrefs()
+                        }
+                        val nextCooldown = if (term.attention == EffectiveAttention.WORKING) {
+                            System.currentTimeMillis() + TIMELINE_AI_WORKING_COOLDOWN_MS
+                        } else {
+                            0L
+                        }
+                        if (nextCooldown > 0L) timelineAiCooldownMs[globalKey] = nextCooldown
+                        _state.update { s ->
+                            val cur = s.timelineByTerminal[globalKey] ?: extracted
+                            s.copy(
+                                timelineByTerminal = s.timelineByTerminal + (
+                                    globalKey to cur.copy(brief = nextBrief, isAiRefreshing = false)
+                                ),
+                            )
+                        }
+                    } else {
+                        timelineAiCooldownMs[globalKey] = System.currentTimeMillis() + TIMELINE_AI_ERROR_COOLDOWN_MS
+                        _state.update { s ->
+                            val cur = s.timelineByTerminal[globalKey] ?: extracted
+                            s.copy(timelineByTerminal = s.timelineByTerminal + (globalKey to cur.copy(isAiRefreshing = false)))
+                        }
+                        if (forceAiBrief) {
+                            flashToast("AI 简报提炼暂不可用，已保留本地简报")
+                        }
+                    }
+                }
+            } finally {
+                inFlightTimelineKeys.remove(globalKey)
+            }
+        }
+    }
+
+    fun pinTerminalTimelineSession(globalKey: String, path: String?) {
+        if (path.isNullOrBlank()) {
+            timelinePins.remove(globalKey)
+            flashToast("已恢复自动会话匹配")
+        } else {
+            timelinePins[globalKey] = path
+            flashToast("已本地固定该会话映射")
+        }
+        persistPrefs()
+        // Clear previous fileIdentity so extractor reloads the newly pinned transcript immediately
+        _state.update { s ->
+            val cur = s.timelineByTerminal[globalKey]
+            if (cur != null) {
+                s.copy(
+                    timelineByTerminal = s.timelineByTerminal + (
+                        globalKey to cur.copy(pinnedPath = path, fileIdentity = null)
+                    ),
+                )
+            } else {
+                s
+            }
+        }
+        refreshTerminalTimeline(globalKey, forceAiBrief = false)
+    }
+
+    private fun buildBriefCacheKey(ui: TerminalTimelineUi): String? {
+        if (ui.source.isBlank() || ui.sessionId.isBlank() || ui.turns.isEmpty()) return null
+        val sz = ui.fileIdentity?.size ?: 0L
+        return "${ui.source}:${ui.sessionId}:$sz:${ui.turns.size}"
+    }
+
     companion object {
         private const val MAX_MESSAGES = 120
         private const val MAX_RADAR_SUMMARIES = 12
         private const val WORKING_SUMMARY_COOLDOWN_MS = 25_000L
         private const val AUTO_UPDATE_INTERVAL_MS = 6L * 60L * 60L * 1000L
+        private const val UNDO_DISMISS_WINDOW_MS = 8_000L
+        private const val NEIGHBOR_CACHE_TTL_MS = 90_000L
+        private const val TIMELINE_AI_WORKING_COOLDOWN_MS = 45_000L
+        private const val TIMELINE_AI_ERROR_COOLDOWN_MS = 60_000L
+        private const val MAX_TIMELINE_PINS = 80
+        private const val MAX_TIMELINE_BRIEF_CACHE = 60
         private const val INITIAL_ATTACH_HISTORY_LINES = 1_200
         private const val REATTACH_HISTORY_LINES = 400
         private const val MEDIUM_EXPANDED_HISTORY_LINES = 4_000

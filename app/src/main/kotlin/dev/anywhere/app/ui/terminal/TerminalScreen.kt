@@ -106,6 +106,7 @@ import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -119,6 +120,7 @@ import androidx.compose.ui.window.PopupProperties
 import androidx.core.content.res.ResourcesCompat
 import dev.anywhere.app.R
 import dev.anywhere.app.data.ActiveTerminalUi
+import dev.anywhere.app.data.timeline.TerminalTimelineUi
 import dev.anywhere.app.ui.hosts.AppleGlassDialog
 import dev.anywhere.app.ui.theme.LocalAnywhereColors
 import dev.anywhere.core.vt.CellAttr
@@ -179,6 +181,11 @@ fun TerminalScreen(
     onInterrupt: () -> Unit,
     onKill: () -> Unit,
     onShowToast: (String) -> Unit,
+    timelineState: TerminalTimelineUi? = null,
+    hasAiModel: Boolean = false,
+    onOpenTimeline: () -> Unit = {},
+    onRefreshTimeline: (Boolean) -> Unit = {},
+    onPinTimelineSession: (String?) -> Unit = {},
 ) {
     val c = LocalAnywhereColors.current
     val context = LocalContext.current
@@ -201,6 +208,7 @@ fun TerminalScreen(
     var dpadOpen by remember { mutableStateOf(false) }
     var menuExpanded by remember { mutableStateOf(false) }
     var confirmKillOpen by remember { mutableStateOf(false) }
+    var timelineOpen by remember(terminal.globalKey) { mutableStateOf(false) }
     var copyOverlayPayload by remember(terminal.globalKey) {
         mutableStateOf<Pair<VtLogicalTextSnapshot, EditorialDocument>?>(null)
     }
@@ -462,6 +470,32 @@ fun TerminalScreen(
                         )
                     }
                 }
+            }
+
+            // Single crisp Timeline (脉络) entry button
+            Box(
+                modifier = Modifier
+                    .size(30.dp)
+                    .clip(CircleShape)
+                    .background(if (timelineOpen) c.accent.copy(alpha = 0.16f) else c.surface)
+                    .border(
+                        0.75.dp,
+                        if (timelineOpen) c.accent.copy(alpha = 0.55f) else c.border,
+                        CircleShape,
+                    )
+                    .clickable {
+                        dpadOpen = false
+                        timelineOpen = true
+                        onOpenTimeline()
+                    },
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    painter = painterResource(R.drawable.ic_timeline),
+                    contentDescription = "会话脉络",
+                    tint = if (timelineOpen) c.accent else c.muted,
+                    modifier = Modifier.size(16.dp),
+                )
             }
 
             // Single clean overflow menu (keeps header spacious & prevents accidental Kill!)
@@ -1250,6 +1284,22 @@ fun TerminalScreen(
                 onShowToast = onShowToast,
             )
         }
+    }
+
+    AnimatedVisibility(
+        visible = timelineOpen,
+        enter = fadeIn(tween(160)),
+        exit = fadeOut(tween(120)),
+    ) {
+        TerminalTimelineOverlay(
+            terminalTitle = terminal.title,
+            timeline = timelineState,
+            hasAiModel = hasAiModel,
+            onClose = { timelineOpen = false },
+            onRefresh = onRefreshTimeline,
+            onPinSession = onPinTimelineSession,
+            onShowToast = onShowToast,
+        )
     }
     }
 

@@ -137,6 +137,7 @@ fun DispatchScreen(
     onSendReply: (UnifiedTerminal, String) -> Unit,
     onToggleResolved: (String) -> Unit,
     onResolveTerminalPending: (String) -> Unit,
+    onUndoDismiss: () -> Unit = {},
     onTogglePinTerminal: (String) -> Unit,
     onPromoteFyi: (String) -> Unit,
     onToggleScreen: (String) -> Unit,
@@ -155,6 +156,39 @@ fun DispatchScreen(
 
     val members = state.terminals
     val membersByKey = remember(members) { members.associateBy { it.globalKey } }
+    // Roll up blocked/error child sub-agents onto their root parent terminal so parent cards never miss a stalled child
+    val blockedSubAgentsByParent = remember(members) {
+        val byHostAddr = HashMap<Pair<String, String>, UnifiedTerminal>(members.size)
+        for (m in members) {
+            byHostAddr[m.hostId to m.record.address] = m
+        }
+        val counts = HashMap<String, Int>()
+        for (child in members) {
+            if (!child.record.isLive) continue
+            if (child.attention != EffectiveAttention.BLOCKED && child.attention != EffectiveAttention.ERROR) continue
+            var cur = child
+            var root: UnifiedTerminal? = null
+            var hops = 0
+            while (hops < 6) {
+                val pAddr = cur.record.parent?.trim().orEmpty()
+                if (pAddr.isEmpty()) break
+                val qualified = if (!pAddr.contains('/') && !cur.record.machinePrefix.isNullOrBlank()) {
+                    "${cur.record.machinePrefix}/$pAddr"
+                } else {
+                    pAddr
+                }
+                val parent = byHostAddr[cur.hostId to qualified] ?: byHostAddr[cur.hostId to pAddr] ?: break
+                if (parent.globalKey == cur.globalKey) break
+                root = parent
+                cur = parent
+                hops++
+            }
+            if (root != null) {
+                counts[root.globalKey] = (counts[root.globalKey] ?: 0) + 1
+            }
+        }
+        counts
+    }
     val selectedTarget = remember(state.dispatchTargetKey, state.replyQuote, members) {
         val key = state.dispatchTargetKey ?: state.replyQuote?.globalKey
         members.find { it.globalKey == key }
@@ -569,6 +603,52 @@ fun DispatchScreen(
                     },
                 ),
         ) {
+            AnimatedVisibility(
+                visible = state.pendingUndoDismiss != null,
+                enter = fadeIn(tween(150)) + expandVertically(),
+                exit = fadeOut(tween(130)) + shrinkVertically(),
+            ) {
+                state.pendingUndoDismiss?.let { undo ->
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 6.dp)
+                            .clip(RoundedCornerShape(13.dp))
+                            .background(c.popover)
+                            .border(0.8.dp, c.done.copy(alpha = 0.32f), RoundedCornerShape(13.dp))
+                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(7.dp)
+                                .clip(CircleShape)
+                                .background(c.done),
+                        )
+                        Text(
+                            text = "已标为处理 · ${undo.label}",
+                            color = c.foreground,
+                            fontSize = 12.5.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
+                        )
+                        Text(
+                            text = "撤销",
+                            color = c.accent,
+                            fontSize = 12.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(c.accent.copy(alpha = 0.14f))
+                                .clickable { onUndoDismiss() }
+                                .padding(horizontal = 10.dp, vertical = 4.dp),
+                        )
+                    }
+                }
+            }
+
             AnimatedVisibility(visible = state.draftingAgents.isNotEmpty()) {
                 val draftingLabel = remember(state.draftingAgents) {
                     when (state.draftingAgents.size) {
@@ -870,6 +950,7 @@ fun DispatchScreen(
                 recentNonPinned = recentNonPinned,
                 cardSummaries = state.cardSummaries,
                 latestBubbleByKey = latestBubbleByKey,
+                blockedSubAgentsByParent = blockedSubAgentsByParent,
                 isPinned = { term -> state.isTerminalPinned(term) },
                 hasBlockedPending = hasBlockedPending,
                 hasSummaryModel = state.activeSummaryModel != null,
@@ -1671,6 +1752,7 @@ private fun LiveFocusSheetContent(
     recentNonPinned: List<UnifiedTerminal>,
     cardSummaries: Map<String, String>,
     latestBubbleByKey: Map<String, DispatchMessage>,
+    blockedSubAgentsByParent: Map<String, Int>,
     isPinned: (UnifiedTerminal) -> Boolean,
     hasBlockedPending: Boolean,
     hasSummaryModel: Boolean,
@@ -1788,6 +1870,7 @@ private fun LiveFocusSheetContent(
                                 pinned = isPinned(item),
                                 showResolve = item.attention != EffectiveAttention.BLOCKED &&
                                     item.attention != EffectiveAttention.ERROR,
+                                blockedSubAgentCount = blockedSubAgentsByParent[item.globalKey] ?: 0,
                                 onOpenTerminal = { onOpenTerminal(item.globalKey) },
                                 onReply = { onReplyToTerminal(item) },
                                 onResolve = { onResolvePending(item.globalKey) },
@@ -1809,6 +1892,7 @@ private fun LiveFocusSheetContent(
                                 aiSummary = cardSummaries[item.globalKey],
                                 pinned = isPinned(item),
                                 showResolve = false,
+                                blockedSubAgentCount = blockedSubAgentsByParent[item.globalKey] ?: 0,
                                 onOpenTerminal = { onOpenTerminal(item.globalKey) },
                                 onReply = { onReplyToTerminal(item) },
                                 onResolve = {},
@@ -1854,6 +1938,7 @@ private fun LiveFocusSheetContent(
                                         ?: latestBubbleByKey[item.globalKey]?.text,
                                     pinned = true,
                                     showResolve = false,
+                                    blockedSubAgentCount = blockedSubAgentsByParent[item.globalKey] ?: 0,
                                     onOpenTerminal = { onOpenTerminal(item.globalKey) },
                                     onReply = { onReplyToTerminal(item) },
                                     onResolve = {},
@@ -1890,6 +1975,7 @@ private fun LiveFocusSheetContent(
                                         ?: latestBubbleByKey[item.globalKey]?.text,
                                     pinned = false,
                                     showResolve = false,
+                                    blockedSubAgentCount = blockedSubAgentsByParent[item.globalKey] ?: 0,
                                     onOpenTerminal = { onOpenTerminal(item.globalKey) },
                                     onReply = { onReplyToTerminal(item) },
                                     onResolve = {},
@@ -1952,6 +2038,7 @@ private fun FocusTerminalRow(
     aiSummary: String?,
     pinned: Boolean,
     showResolve: Boolean,
+    blockedSubAgentCount: Int = 0,
     onOpenTerminal: () -> Unit,
     onReply: () -> Unit,
     onResolve: () -> Unit,
@@ -2001,6 +2088,18 @@ private fun FocusTerminalRow(
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f),
                 )
+                if (blockedSubAgentCount > 0) {
+                    Text(
+                        text = if (blockedSubAgentCount > 1) "子任务阻塞 ×$blockedSubAgentCount" else "子任务阻塞",
+                        color = c.blocked,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Medium,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(5.dp))
+                            .background(c.blocked.copy(alpha = 0.13f))
+                            .padding(horizontal = 5.dp, vertical = 1.dp),
+                    )
+                }
                 Text(
                     text = formatElapsed(item.record.lastActivityMs),
                     color = c.dim,

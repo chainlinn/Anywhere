@@ -291,6 +291,7 @@ class HostSession(
                 _snapshot.update {
                     it.copy(
                         phase = HostConnectionPhase.CONNECTED,
+                        coreId = client.hello.coreId,
                         coreName = client.hello.coreName,
                         coreVersion = client.hello.version,
                         rttMs = handshakeRtt,

@@ -1,0 +1,453 @@
+package dev.anywhere.app.data.topology
+
+import androidx.compose.runtime.Immutable
+import dev.anywhere.core.protocol.MachineInfo
+
+enum class PeerSignatureSource {
+    ANYWHERE,
+    ANYTIME,
+    GENERIC,
+}
+
+@Immutable
+data class PeerTunnelSignature(
+    val source: PeerSignatureSource,
+    val peerId: String,
+    val peerHubCoreId: String? = null,
+    val peerViaCoreId: String? = null,
+    val expiresAtMs: Long? = null,
+) {
+    fun isExpired(nowMs: Long = System.currentTimeMillis()): Boolean =
+        expiresAtMs != null && expiresAtMs > 0L && expiresAtMs <= nowMs
+}
+
+data class ParsedRelayRoute(
+    val jumpHint: String?,
+    val destination: String,
+    val isRelayed: Boolean,
+    val peerSig: PeerTunnelSignature? = null,
+)
+
+/**
+ * Strictly sanitized 1st-hop neighbor observed on a remote machine's `hc machine ls --json`.
+ * Raw `--via` commands are NEVER stored here (prevents accidental credential leakage).
+ */
+@Immutable
+data class RemoteNeighborEntry(
+    val remoteName: String,
+    val coreId: String?,
+    val host: String,
+    val sanitizedTarget: String,
+    val via: Boolean,
+    val temporary: Boolean,
+    val remoteState: String,
+    val peerSig: PeerTunnelSignature? = null,
+) {
+    val isLive: Boolean get() = remoteState == "connected" || remoteState == "connecting"
+    val isReversePeer: Boolean get() = peerSig != null || (temporary && via)
+}
+
+@Immutable
+data class RemoteNeighborSnapshot(
+    val machineName: String,
+    val coreId: String? = null,
+    val neighbors: List<RemoteNeighborEntry> = emptyList(),
+    val fetchedAtMs: Long = 0L,
+    val error: String? = null,
+)
+
+@Immutable
+data class PeerHubCapability(
+    val checked: Boolean = false,
+    val available: Boolean = false,
+    val hasPython3: Boolean = false,
+    val hasHc: Boolean = false,
+    val error: String? = null,
+)
+
+@Immutable
+data class NativePeerEndpoint(
+    val machine: String, // "local" for the entry IP hub itself, or federated machine name
+    val coreId: String? = null,
+    val jumpName: String? = null,
+    val jumpCoreId: String? = null,
+)
+
+@Immutable
+data class NativePeerLink(
+    val linkId: String,
+    val alias: String,
+    val consumer: NativePeerEndpoint,
+    val provider: NativePeerEndpoint,
+    val state: String, // "connecting" | "active" | "disconnecting" | "disconnected"
+    val cleanupState: String? = null, // "removed" | "cleaning" | "unconfirmed"
+    val remotePort: Int = 0,
+    val createdAtMs: Long = 0L,
+    val expiresAtMs: Long? = null,
+    val activeSessions: Int = 0,
+    val bytesRelayed: Long = 0L,
+) {
+    val isLive: Boolean get() = state == "active" || state == "connecting"
+    fun remainingSec(nowMs: Long = System.currentTimeMillis()): Long? {
+        val exp = expiresAtMs ?: return null
+        if (exp <= 0L) return null
+        return ((exp - nowMs) / 1000L).coerceAtLeast(0L)
+    }
+}
+
+@Immutable
+data class ScopePeerMeta(
+    val remoteName: String,
+    val temporary: Boolean,
+    val via: Boolean,
+    val remoteState: String,
+    val isManagedChild: Boolean,
+    val isReversePeer: Boolean,
+    val isLocalOwned: Boolean = false,
+    val peerSig: PeerTunnelSignature? = null,
+    val localLink: NativePeerLink? = null,
+)
+
+@Immutable
+data class ScopeCardPresentation(
+    val isReverse: Boolean = false,
+    val isLocalOwned: Boolean = false,
+    val remoteAlias: String = "",
+    val diffAlias: Boolean = false,
+    val viaAnchor: String = "",
+    val detailText: String = "",
+)
+
+object PeerSignatureParser {
+    private val HC_NAME_RE = Regex("^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$")
+    private val ANYWHERE_ID_RE = Regex("""\bANYWHERE_PEER_ID=([A-Za-z0-9._-]{2,64})\b""")
+    private val ANYWHERE_HUB_RE = Regex("""\bANYWHERE_PEER_HUB=([A-Za-z0-9._-]{1,64})\b""")
+    private val ANYWHERE_VIA_RE = Regex("""\bANYWHERE_PEER_VIA=([A-Za-z0-9._-]{1,64})\b""")
+    private val ANYWHERE_EXP_RE = Regex("""\bANYWHERE_PEER_EXP=([0-9]{1,12})\b""")
+
+    private val ANYTIME_ID_RE = Regex("""\bANYTIME_PEER_ID=([A-Za-z0-9._-]{2,64})\b""")
+    private val ANYTIME_HUB_RE = Regex("""\bANYTIME_PEER_HUB=([A-Za-z0-9._-]{1,64})\b""")
+    private val ANYTIME_VIA_RE = Regex("""\bANYTIME_PEER_VIA=([A-Za-z0-9._-]{1,64})\b""")
+    private val ANYTIME_EXP_RE = Regex("""\bANYTIME_PEER_EXP=([0-9]{1,12})\b""")
+
+    private val QUOTED_ARG_RE = Regex("""'([^']+)'""")
+    private val SSH_JUMP_FLAG_RE = Regex("""(?:^|\s)-J\s+([^\s'"]+)""")
+    private val SSH_PROXY_JUMP_RE = Regex("""ProxyJump=([^\s'"]+)""", RegexOption.IGNORE_CASE)
+    private val SECRET_ENV_RE = Regex("""(ANY(?:WHERE|TIME)_HC_AUTH\s+)[A-Za-z0-9._~+/-]{8,}""")
+    private val B64_TOKEN_RE = Regex("""\b([A-Za-z0-9_-]{36,})\b""")
+
+    fun isValidHcName(name: String?): Boolean = !name.isNullOrBlank() && HC_NAME_RE.matches(name.trim())
+
+    fun shellSingleQuote(value: String): String = "'" + value.replace("'", "'\"'\"'") + "'"
+
+    fun sanitizeDiagnostic(raw: String, extraSecrets: Collection<String> = emptyList()): String {
+        var out = raw
+        for (secret in extraSecrets) {
+            if (secret.length >= 8) out = out.replace(secret, "[REDACTED]")
+        }
+        out = SECRET_ENV_RE.replace(out, "$1[REDACTED]")
+        out = B64_TOKEN_RE.replace(out) { m ->
+            val v = m.groupValues[1]
+            // Preserve UUIDs/sha256 labels/paths, redact high-entropy bare tokens
+            if (v.contains('-') && v.length == 36) v else "[REDACTED]"
+        }
+        return out.trim().take(280)
+    }
+
+    /**
+     * Extracts strictly non-secret tunnel metadata from a remote `--via` target string.
+     * Supports both pure-native `ANYWHERE_PEER_*` tags and zero-coupling `ANYTIME_PEER_*` tags.
+     */
+    fun parsePeerSignature(target: String?): PeerTunnelSignature? {
+        if (target.isNullOrBlank()) return null
+        if (target.contains("ANYWHERE_PEER_ID=")) {
+            val id = ANYWHERE_ID_RE.find(target)?.groupValues?.get(1) ?: return null
+            val hub = ANYWHERE_HUB_RE.find(target)?.groupValues?.get(1)?.takeUnless { it == "local" }
+            val via = ANYWHERE_VIA_RE.find(target)?.groupValues?.get(1)?.takeUnless { it == "local" }
+            val expSec = ANYWHERE_EXP_RE.find(target)?.groupValues?.get(1)?.toLongOrNull() ?: 0L
+            return PeerTunnelSignature(
+                source = PeerSignatureSource.ANYWHERE,
+                peerId = id,
+                peerHubCoreId = hub,
+                peerViaCoreId = via,
+                expiresAtMs = if (expSec > 0L) expSec * 1000L else null,
+            )
+        }
+        if (target.contains("ANYTIME_PEER_ID=")) {
+            val id = ANYTIME_ID_RE.find(target)?.groupValues?.get(1) ?: return null
+            val hub = ANYTIME_HUB_RE.find(target)?.groupValues?.get(1)?.takeUnless { it == "local" }
+            val via = ANYTIME_VIA_RE.find(target)?.groupValues?.get(1)?.takeUnless { it == "local" }
+            val expSec = ANYTIME_EXP_RE.find(target)?.groupValues?.get(1)?.toLongOrNull() ?: 0L
+            return PeerTunnelSignature(
+                source = PeerSignatureSource.ANYTIME,
+                peerId = id,
+                peerHubCoreId = hub,
+                peerViaCoreId = via,
+                expiresAtMs = if (expSec > 0L) expSec * 1000L else null,
+            )
+        }
+        return null
+    }
+
+    /**
+     * Parses forwarding/jump lineage for ANY `MachineInfo`:
+     * - Pure-native `ANYWHERE_PEER_*` and cross-client `ANYTIME_PEER_*` reverse tunnels
+     * - `anytime-via <jump> <dest>` and legacy `relay-ssh.sh`
+     * - Standard OpenSSH `ssh -J <jump> <dest>` / `-o ProxyJump=<jump>`
+     */
+    fun parseRelayRouteInfo(m: MachineInfo): ParsedRelayRoute {
+        val raw = m.target.trim()
+        val sig = if (m.via || raw.contains("_PEER_ID=")) parsePeerSignature(raw) else null
+        if (sig != null) {
+            return ParsedRelayRoute(
+                jumpHint = null,
+                destination = m.host.ifBlank { m.name },
+                isRelayed = true,
+                peerSig = sig,
+            )
+        }
+        if (raw.startsWith("anytime-via ")) {
+            val parts = raw.split(Regex("\\s+")).filter { it.isNotBlank() }
+            if (parts.size >= 3) {
+                return ParsedRelayRoute(jumpHint = parts[1], destination = parts[2], isRelayed = true)
+            }
+        }
+        if (raw.contains("relay-ssh.sh")) {
+            val quoted = QUOTED_ARG_RE.findAll(raw).map { it.groupValues[1] }.toList()
+            if (quoted.size >= 3) {
+                return ParsedRelayRoute(jumpHint = quoted[1], destination = quoted[2], isRelayed = true)
+            }
+        }
+        if (m.via && raw.contains("ssh")) {
+            val jump = SSH_JUMP_FLAG_RE.find(raw)?.groupValues?.get(1)
+                ?: SSH_PROXY_JUMP_RE.find(raw)?.groupValues?.get(1)
+            if (!jump.isNullOrBlank()) {
+                val cleanJump = jump.substringBefore(',').substringAfter('@').substringBefore(':')
+                val tokens = raw.split(Regex("\\s+")).filter { it.isNotBlank() }
+                val dest = tokens.lastOrNull { !it.startsWith("-") && it != jump && it != "ssh" }
+                    ?: m.host.ifBlank { m.name }
+                return ParsedRelayRoute(jumpHint = cleanJump.ifBlank { jump }, destination = dest, isRelayed = true)
+            }
+        }
+        val dest = if (m.via) m.host.ifBlank { m.name } else raw.ifBlank { m.host }
+        return ParsedRelayRoute(jumpHint = null, destination = dest, isRelayed = m.via)
+    }
+
+    /**
+     * Resolves which local transit hop an inbound reverse HC machine physically traversed:
+     * 1. Explicit `*_PEER_VIA` jump host Core ID
+     * 2. Otherwise `*_PEER_HUB` if the orchestrating hub is another known machine in this tree
+     * 3. Otherwise `null` (1-hop direct reverse -> anchored directly to entry hub)
+     */
+    fun resolveInboundReverseAnchor(
+        peerSig: PeerTunnelSignature?,
+        entryCoreId: String?,
+        machineCoreId: String?,
+        byCoreId: Map<String, String>, // coreId -> machineName (excluding entry hub)
+    ): String? {
+        if (peerSig == null) return null
+        fun pick(cid: String?): String? {
+            if (cid.isNullOrBlank() || cid == "local") return null
+            if (!entryCoreId.isNullOrBlank() && cid == entryCoreId) return null
+            if (!machineCoreId.isNullOrBlank() && cid == machineCoreId) return null
+            return byCoreId[cid]
+        }
+        return pick(peerSig.peerViaCoreId) ?: pick(peerSig.peerHubCoreId)
+    }
+
+    /**
+     * Resolves ALL truthful 1st-hop peers visible from [scopeMachineName]'s own HC address book:
+     * - Managed bridged children parented by [scopeMachineName]
+     * - Read-only probed 1st-hop neighbors (cycles allowed, expired reverse signatures ignored!)
+     * - Active reverse links orchestrated by this Anywhere hub (instant 0ms sync)
+     *
+     * Map key: `null` represents the entry IP hub itself; non-null `String` is a federated machine name.
+     */
+    fun resolveScopeNeighborMap(
+        scopeMachineName: String,
+        allMachines: List<MachineInfo>,
+        entryCoreId: String?,
+        directParentByMachine: Map<String, String?>, // machineName -> parentMachineName (null = entry hub)
+        neighborsByMachine: Map<String, RemoteNeighborSnapshot>,
+        livePeerLinks: List<NativePeerLink>,
+        nowMs: Long = System.currentTimeMillis(),
+    ): Map<String?, ScopePeerMeta> {
+        val out = LinkedHashMap<String?, ScopePeerMeta>()
+        val byCoreId = HashMap<String, String>()
+        val byName = HashMap<String, MachineInfo>()
+        for (m in allMachines) {
+            if (m.name.isBlank()) continue
+            byName[m.name] = m
+            if (!m.id.isNullOrBlank() && !m.temporary) {
+                byCoreId.putIfAbsent(m.id!!, m.name)
+            }
+        }
+
+        // 1. Managed forward bridged children parented by scopeMachineName
+        for (m in allMachines) {
+            if (m.name.isBlank() || m.name == scopeMachineName) continue
+            if (directParentByMachine[m.name] == scopeMachineName) {
+                val parsed = parseRelayRouteInfo(m)
+                out[m.name] = ScopePeerMeta(
+                    remoteName = m.name,
+                    temporary = m.temporary,
+                    via = m.via,
+                    remoteState = m.state,
+                    isManagedChild = parsed.peerSig == null,
+                    isReversePeer = parsed.peerSig != null,
+                    peerSig = parsed.peerSig,
+                )
+            }
+        }
+
+        // 2. Read-only probed 1st-hop neighbors from scopeMachineName's own `hc machine ls`
+        val probed = neighborsByMachine[scopeMachineName]?.neighbors.orEmpty()
+        for (nb in probed) {
+            val targetKey: String? = when {
+                !entryCoreId.isNullOrBlank() && nb.coreId == entryCoreId -> null
+                !nb.coreId.isNullOrBlank() && nb.coreId in byCoreId -> byCoreId.getValue(nb.coreId)
+                nb.remoteName in byName -> nb.remoteName
+                else -> continue
+            }
+            if (targetKey == scopeMachineName) continue
+            if (nb.peerSig?.isExpired(nowMs) == true) continue
+            val existing = out[targetKey]
+            if (existing?.isManagedChild == true) {
+                if (nb.remoteName.isNotBlank()) {
+                    out[targetKey] = existing.copy(remoteName = nb.remoteName)
+                }
+                continue
+            }
+            if (!nb.isLive) continue
+            out[targetKey] = ScopePeerMeta(
+                remoteName = nb.remoteName.ifBlank { targetKey ?: "hub" },
+                temporary = nb.temporary,
+                via = nb.via,
+                remoteState = nb.remoteState,
+                isManagedChild = false,
+                isReversePeer = nb.isReversePeer,
+                isLocalOwned = !entryCoreId.isNullOrBlank() && nb.peerSig?.peerHubCoreId == entryCoreId,
+                peerSig = nb.peerSig,
+            )
+        }
+
+        // 3. Active reverse-mounted HC peer links owned by this hub (instant 0ms sync)
+        for (link in livePeerLinks) {
+            if (!link.isLive || link.consumer.machine != scopeMachineName) continue
+            if (link.expiresAtMs != null && link.expiresAtMs > 0L && link.expiresAtMs <= nowMs) continue
+            val prov = link.provider.machine
+            val targetKey: String? = when {
+                prov == "local" -> null
+                prov in byName -> prov
+                else -> continue
+            }
+            if (targetKey == scopeMachineName) continue
+            if (out[targetKey]?.isManagedChild == true) continue
+            out[targetKey] = ScopePeerMeta(
+                remoteName = link.alias.ifBlank { targetKey ?: "hub" },
+                temporary = true,
+                via = true,
+                remoteState = if (link.state == "active") "connected" else "connecting",
+                isManagedChild = false,
+                isReversePeer = true,
+                isLocalOwned = true,
+                peerSig = PeerTunnelSignature(
+                    source = PeerSignatureSource.ANYWHERE,
+                    peerId = link.linkId,
+                    peerHubCoreId = entryCoreId,
+                    peerViaCoreId = link.consumer.jumpCoreId,
+                    expiresAtMs = link.expiresAtMs,
+                ),
+                localLink = link,
+            )
+        }
+
+        return out
+    }
+
+    /**
+     * Computes restrained Line-2 presentation metadata (deduplicated `viaAnchor` + `detailText` + `diffAlias`)
+     * matching Anytime `64b47c3` with zero text badges on Line 1.
+     */
+    fun resolveScopeCardMeta(
+        machineName: String?, // null = entry hub itself
+        label: String,
+        entryHubLabel: String,
+        entryCoreId: String?,
+        coreIdToLabel: Map<String, String>,
+        scopeParentName: String?,
+        endpoint: String,
+        peerMeta: ScopePeerMeta?,
+    ): ScopeCardPresentation {
+        if (peerMeta == null) return ScopeCardPresentation()
+        val remoteAlias = peerMeta.remoteName.trim()
+        val isReverse = !peerMeta.isManagedChild && (peerMeta.isReversePeer || peerMeta.temporary)
+        val diffAlias = !peerMeta.isManagedChild &&
+            remoteAlias.isNotEmpty() &&
+            !remoteAlias.equals(label, ignoreCase = true)
+
+        if (!isReverse) {
+            return ScopeCardPresentation(
+                isReverse = false,
+                remoteAlias = remoteAlias,
+                diffAlias = diffAlias,
+            )
+        }
+
+        val hubId = peerMeta.peerSig?.peerHubCoreId
+        // Strict ownership check: NEVER treat an ambiguous missing/local hub string as locally owned!
+        val isLocalOwned = peerMeta.isLocalOwned ||
+            peerMeta.localLink != null ||
+            (!entryCoreId.isNullOrBlank() && !hubId.isNullOrBlank() && hubId == entryCoreId)
+
+        val resolvedHubName = hubId?.let { coreIdToLabel[it] }
+        val viaHost = when {
+            machineName == null -> when {
+                isLocalOwned -> scopeParentName?.takeUnless { it.equals(label, ignoreCase = true) }
+                resolvedHubName != null && !resolvedHubName.equals(label, ignoreCase = true) -> resolvedHubName
+                !hubId.isNullOrBlank() -> "他端中枢"
+                else -> scopeParentName?.takeUnless { it.equals(label, ignoreCase = true) }
+            }
+            isLocalOwned -> entryHubLabel
+            resolvedHubName != null && !resolvedHubName.equals(label, ignoreCase = true) -> resolvedHubName
+            !hubId.isNullOrBlank() -> "他端中枢"
+            else -> scopeParentName?.takeUnless { it.equals(label, ignoreCase = true) }
+        }
+
+        val viaAnchor = viaHost?.takeIf { it.isNotBlank() }
+            ?: remoteAlias.takeIf { it.isNotBlank() }
+            ?: endpoint
+
+        val detailText = when {
+            machineName == null -> if (!viaHost.isNullOrBlank() && diffAlias) remoteAlias else endpoint
+            else -> {
+                val redundant = endpoint.isBlank() ||
+                    endpoint.equals(label, ignoreCase = true) ||
+                    endpoint.equals(viaAnchor, ignoreCase = true)
+                if (redundant) {
+                    if (diffAlias && !remoteAlias.equals(viaAnchor, ignoreCase = true)) remoteAlias else ""
+                } else {
+                    endpoint
+                }
+            }
+        }
+
+        return ScopeCardPresentation(
+            isReverse = true,
+            isLocalOwned = isLocalOwned,
+            remoteAlias = remoteAlias,
+            diffAlias = diffAlias,
+            viaAnchor = viaAnchor,
+            detailText = detailText,
+        )
+    }
+
+    fun buildSafeVerifyCommand(alias: String): String {
+        val clean = alias.trim()
+        return if (isValidHcName(clean)) {
+            "hc machine ls && hc exec --on $clean -- hostname"
+        } else {
+            "hc machine ls && hc exec --on ${shellSingleQuote(clean)} -- hostname"
+        }
+    }
+}

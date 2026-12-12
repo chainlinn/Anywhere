@@ -42,6 +42,7 @@ data class RemoteModelOption(
 enum class SummaryMode(val wireValue: String) {
     CARD("card"),
     CHAT("chat"),
+    BRIEF("brief"),
 }
 
 enum class ChatSummaryKind {
@@ -56,6 +57,17 @@ data class SummaryResult(
     val error: String? = null,
 ) {
     val isSuccess: Boolean get() = summary.isNotBlank() && error == null
+}
+
+data class SessionBriefResult(
+    val goal: String,
+    val now: String,
+    val next: String,
+    val usedModelId: String = "",
+    val error: String? = null,
+) {
+    val isSuccess: Boolean
+        get() = error == null && (goal.isNotBlank() || now.isNotBlank() || next.isNotBlank())
 }
 
 /**
@@ -300,6 +312,89 @@ object SummaryEngine {
         )
     }
 
+    suspend fun summarizeBrief(
+        client: CoreClient,
+        model: RemoteModelOption,
+        status: String,
+        title: String,
+        digestContext: String,
+    ): SessionBriefResult {
+        val trimmed = digestContext.trim()
+        if (trimmed.isEmpty()) {
+            return SessionBriefResult(goal = "", now = "", next = "", error = "empty digest context")
+        }
+        if (!client.hello.hasMethod("machine.exec") || client.isClosed) {
+            return SessionBriefResult(goal = "", now = "", next = "", error = "machine.exec unavailable")
+        }
+
+        val payload = buildJsonObject {
+            put("modelId", model.modelId)
+            put("providerKey", model.providerKey)
+            put("status", status)
+            put("title", title)
+            put("screen", trimmed.takeLast(5_500))
+            put("mode", SummaryMode.BRIEF.wireValue)
+        }.toString().toByteArray(StandardCharsets.UTF_8)
+
+        val execRes = runCatching {
+            client.execOnMachine(
+                argv = listOf("python3", "-c", INLINE_SUMMARIZER_PY),
+                input = payload,
+                onMachine = model.sourceMachine,
+                timeoutSec = 18.0,
+            )
+        }.getOrElse { err ->
+            return SessionBriefResult(goal = "", now = "", next = "", error = err.message ?: "exec failed")
+        }
+
+        if (execRes.timedOut) {
+            return SessionBriefResult(goal = "", now = "", next = "", error = "brief timed out")
+        }
+        return parseBriefStdout(execRes.stdout, execRes.stderr)
+    }
+
+    fun parseBriefStdout(
+        stdout: String,
+        stderr: String = "",
+    ): SessionBriefResult {
+        val jsonLine = stdout.lineSequence()
+            .map { it.trim() }
+            .filter { it.startsWith("{") && it.endsWith("}") }
+            .lastOrNull()
+            ?: return SessionBriefResult(
+                goal = "",
+                now = "",
+                next = "",
+                error = stderr.trim().ifBlank { "no brief json output" },
+            )
+
+        val obj = runCatching { json.parseToJsonElement(jsonLine) as? JsonObject }.getOrNull()
+            ?: return SessionBriefResult(goal = "", now = "", next = "", error = "invalid brief json")
+
+        val goal = obj.str("goal")?.trim().orEmpty()
+        val now = obj.str("now")?.trim().orEmpty()
+        val next = obj.str("next")?.trim().orEmpty()
+        val usedModel = obj.str("model").orEmpty()
+        val err = obj.str("error")?.takeIf { it.isNotBlank() }
+
+        if (goal.isEmpty() && now.isEmpty() && next.isEmpty()) {
+            return SessionBriefResult(
+                goal = "",
+                now = "",
+                next = "",
+                usedModelId = usedModel,
+                error = err ?: "empty brief",
+            )
+        }
+        return SessionBriefResult(
+            goal = goal,
+            now = now,
+            next = next,
+            usedModelId = usedModel,
+            error = null,
+        )
+    }
+
     private fun JsonObject.str(key: String): String? = (this[key] as? JsonPrimitive)?.contentOrNull
     private fun JsonObject.bool(key: String): Boolean? = (this[key] as? JsonPrimitive)?.booleanOrNull
 
@@ -326,6 +421,16 @@ PROMPT_CHAT = (
     "- 仅当状态为 done，且任务已干净彻底收尾、无任何报错/警告、无待确认选项、无提问、无待审方案、无后续待拍板事项（如纯查询已完整答完、构建/测试/安装/推送全部成功收尾）时，才输出 [FYI]。\n"
     "- 其他一切情况（状态为 blocked、有任何问号/确认/选项/报错/失败/跳过/待审方案/后续建议/输出截断看不清收尾，或只要有一丝不确定），一律保守输出 [ACTION]。\n"
     "2. 汇报正文：1到2句简短自然的中文（20-55字），像同事在群里汇报一样直接说明结果或卡点，保留关键文件名、命令、错误或数字；不要引号、不要换行、不要客套寒暄。"
+)
+
+PROMPT_BRIEF = (
+    "你是极简开发会话简报器。根据当前窗口最近的对话摘录、产物与状态，输出严格的单行 JSON："
+    '{"goal":"...","now":"...","next":"..."}。\n'
+    "严格要求（去掉一切废话、客套、表格符号和代码片段）：\n"
+    "- goal：10-22字，一句话点明这一段正在推进的核心目标；\n"
+    "- now：12-30字，直接说刚完成了什么或正在执行什么，保留关键文件名/数字；\n"
+    "- next：10-24字，直接说下一步或当前卡点（无卡点可写如「可验收或继续下达指令」）；\n"
+    "- 纯中文极简风格，不要 Markdown、不要引号包裹、不要换行。"
 )
 
 ACTION_SAFETY_RE = re.compile(
@@ -431,6 +536,25 @@ def parse_chat_output(raw, status, max_len=110):
     kind = "fyi" if (status_norm == "done" and tag == "fyi" and text and not ACTION_SAFETY_RE.search(text)) else "action"
     return text, kind
 
+def parse_brief_output(raw):
+    if not raw:
+        return None
+    cleaned_raw = re.sub(r"^```[a-zA-Z]*\s*|\s*```$", "", raw.strip()).strip()
+    m = re.search(r"\{[\s\S]*\}", cleaned_raw)
+    candidate = m.group(0) if m else cleaned_raw
+    try:
+        obj = json.loads(candidate)
+    except Exception:
+        return None
+    if not isinstance(obj, dict):
+        return None
+    g = clean_summary(str(obj.get("goal") or ""), 38)
+    n = clean_summary(str(obj.get("now") or ""), 54)
+    nx = clean_summary(str(obj.get("next") or ""), 44)
+    if not (g or n or nx):
+        return None
+    return {"goal": g, "now": n, "next": nx}
+
 def call_anthropic(cfg, system_prompt, user_prompt):
     url = cfg["baseUrl"]
     if not url.endswith("/v1/messages"):
@@ -438,7 +562,7 @@ def call_anthropic(cfg, system_prompt, user_prompt):
     is_deepseek = "deepseek" in cfg["id"].lower()
     body = {
         "model": cfg["id"],
-        "max_tokens": 512 if is_deepseek else 180,
+        "max_tokens": 512 if is_deepseek else 320,
         "system": system_prompt,
         "messages": [{"role": "user", "content": user_prompt}],
     }
@@ -499,22 +623,31 @@ def main():
     screen = req.get("screen") or ""
     mode = req.get("mode") or "card"
     is_chat = mode == "chat"
+    is_brief = mode == "brief"
     if not screen.strip():
-        print(json.dumps({"summary": "", "kind": "action"}, ensure_ascii=False))
+        out = {"goal": "", "now": "", "next": ""} if is_brief else {"summary": "", "kind": "action"}
+        print(json.dumps(out, ensure_ascii=False))
         return
     items = load_all_configs()
     cands = select_candidates(items, model_id, provider_key)
     if not cands:
-        print(json.dumps({"summary": "", "kind": "action", "error": "model not found"}, ensure_ascii=False))
+        out = {"goal": "", "now": "", "next": "", "error": "model not found"} if is_brief else {"summary": "", "kind": "action", "error": "model not found"}
+        print(json.dumps(out, ensure_ascii=False))
         sys.exit(1)
-    system_prompt = PROMPT_CHAT if is_chat else PROMPT_CARD
+    system_prompt = PROMPT_BRIEF if is_brief else (PROMPT_CHAT if is_chat else PROMPT_CARD)
     max_len = 110 if is_chat else 48
-    user_prompt = "窗口：" + title + "\n状态：" + status + "\n最近屏幕：\n" + screen
+    user_prompt = ("会话：" + title + "\n状态：" + status + "\n对话摘录：\n" + screen) if is_brief else ("窗口：" + title + "\n状态：" + status + "\n最近屏幕：\n" + screen)
     last_err = ""
     for cfg in cands:
         try:
             raw = call_anthropic(cfg, system_prompt, user_prompt) if "anthropic" in cfg["api"].lower() else call_openai(cfg, system_prompt, user_prompt)
-            if is_chat:
+            if is_brief:
+                parsed = parse_brief_output(raw)
+                if parsed:
+                    parsed["model"] = cfg["id"]
+                    print(json.dumps(parsed, ensure_ascii=False))
+                    return
+            elif is_chat:
                 summary, kind = parse_chat_output(raw, status, max_len)
                 if summary:
                     print(json.dumps({"summary": summary, "kind": kind, "model": cfg["id"]}, ensure_ascii=False))
@@ -532,7 +665,8 @@ def main():
         except Exception as e:
             last_err = cfg["id"] + ": " + str(e)
             continue
-    print(json.dumps({"summary": "", "kind": "action", "error": last_err}, ensure_ascii=False))
+    out = {"goal": "", "now": "", "next": "", "error": last_err} if is_brief else {"summary": "", "kind": "action", "error": last_err}
+    print(json.dumps(out, ensure_ascii=False))
     sys.exit(1)
 
 try:

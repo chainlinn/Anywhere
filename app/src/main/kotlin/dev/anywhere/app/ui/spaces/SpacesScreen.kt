@@ -45,7 +45,6 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Reply
 import androidx.compose.material.icons.rounded.Add
-import androidx.compose.material.icons.rounded.Archive
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.ChevronRight
@@ -69,7 +68,6 @@ import androidx.compose.material.icons.rounded.StopCircle
 import androidx.compose.material.icons.rounded.SystemUpdate
 import androidx.compose.material.icons.rounded.Terminal
 import androidx.compose.material.icons.rounded.Tune
-import androidx.compose.material.icons.rounded.Unarchive
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
@@ -117,6 +115,8 @@ import dev.anywhere.app.data.PendingHostKeyPrompt
 import dev.anywhere.app.data.RemoteModelOption
 import dev.anywhere.app.data.UnifiedTerminal
 import dev.anywhere.app.data.UpdateUiState
+import dev.anywhere.app.data.topology.PeerSignatureParser
+import dev.anywhere.app.data.topology.ScopeCardPresentation
 import dev.anywhere.app.ui.components.AgentBrandGlyph
 import dev.anywhere.app.ui.theme.LocalAnywhereColors
 import dev.anywhere.app.ui.theme.senderTone
@@ -163,7 +163,6 @@ private data class MachineNode(
     val defaultKind: DeviceKind,
     val kind: DeviceKind,
     val isPinned: Boolean,
-    val isArchived: Boolean,
     val hasCustomProfile: Boolean,
     val hasDirectChildren: Boolean,
     val rttMs: Long?,
@@ -171,6 +170,8 @@ private data class MachineNode(
     val isOnline: Boolean,
     val isConnecting: Boolean,
     val isRelayed: Boolean,
+    val isInboundReverse: Boolean = false,
+    val scopeMeta: ScopeCardPresentation = ScopeCardPresentation(),
     val pendingHostKey: PendingHostKeyPrompt?,
     val errorText: String?,
     val spaces: List<SpaceGroup>,
@@ -245,21 +246,6 @@ private sealed interface NodeTreeRow {
         override val key: String = "t:${term.globalKey}"
         override val contentType: String = "terminal"
     }
-
-    data class ShelfHeader(
-        val count: Int,
-        val open: Boolean,
-    ) : NodeTreeRow {
-        override val key: String = "shelf:hdr"
-        override val contentType: String = "shelf_hdr"
-    }
-
-    data class ShelfEntry(
-        val node: MachineNode,
-    ) : NodeTreeRow {
-        override val key: String = "shelf:${node.id}"
-        override val contentType: String = "shelf_item"
-    }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -281,11 +267,11 @@ fun SpacesScreen(
     onKillTerminal: (String) -> Unit,
     onSetMachineKind: (nodeId: String, kind: String?) -> Unit,
     onToggleMachinePinned: (nodeId: String) -> Unit,
-    onToggleMachineArchived: (nodeId: String) -> Unit,
     onResetMachineProfile: (nodeId: String) -> Unit,
     onToggleMachineExpanded: (nodeId: String) -> Unit,
     onToggleSpaceExpanded: (spaceId: String, currentlyExpanded: Boolean) -> Unit,
     onProbeMachineRtt: (hostId: String, machineName: String?) -> Unit,
+    onOpenTopology: (hostId: String?, preselectNodeKey: String?) -> Unit = { _, _ -> },
     onToggleTheme: () -> Unit,
     onOpenDeviceKey: () -> Unit,
     onSelectSummaryModel: (String) -> Unit,
@@ -306,7 +292,6 @@ fun SpacesScreen(
     var actionTargetNode by remember { mutableStateOf<MachineNode?>(null) }
     var actionTargetTerminal by remember { mutableStateOf<UnifiedTerminal?>(null) }
     var confirmKillKey by remember { mutableStateOf<String?>(null) }
-    var shelfOpen by remember { mutableStateOf(false) }
 
     val expandedSubs = remember { mutableStateMapOf<String, Boolean>() }
 
@@ -315,7 +300,7 @@ fun SpacesScreen(
         buildFlatMachineNodes(state.hosts, state.terminals, state.machineProfiles, query)
     }
 
-    // Build pre-order N-hop hub tree for the dropdown perspective picker (entries + any N-hop jump hub with children)
+    // Build pre-order perspective picker covering ALL nodes (entry hubs + direct + bridged)
     val perspectiveHubs = remember(allNodes) {
         buildPerspectiveHubTree(allNodes)
     }
@@ -323,35 +308,59 @@ fun SpacesScreen(
         (activeScope as? SpaceScopeFilter.Hub)?.let { h -> allNodes.find { it.id == h.nodeId } }
     }
 
-    // Apply generalized N-hop single-layer scope rule: selected hub X -> X + X's immediate next-hop children
-    val scopedNodes = remember(allNodes, activeHubNode, query) {
+    // Apply truthful 1st-hop neighbor perspective:
+    // - Entry hub focus -> hub + its direct 1-hop machines
+    // - Federated machine S focus -> S + S's real 1st-hop HC address-book peers (managed + permanent cross + reverse!)
+    val primaryNodes = remember(allNodes, activeHubNode, state.neighborsByHost, state.peerLinksByHost, query) {
         if (query.isNotEmpty() || activeHubNode == null) {
             allNodes
-        } else {
+        } else if (activeHubNode.machineName == null) {
             val filtered = allNodes.filter { it.id == activeHubNode.id || it.directParentId == activeHubNode.id }
-            // Keep the focused hub node anchored first cleanly
             val head = filtered.filter { it.id == activeHubNode.id }
             val kids = filtered.filter { it.id != activeHubNode.id }
             head + kids
-        }
-    }
-
-    // Separate primary active list from the unified Shelf (manually archived OR offline federated machines)
-    val (primaryNodes, shelvedNodes) = remember(scopedNodes, allNodes, query) {
-        if (query.isNotEmpty()) {
-            scopedNodes to emptyList()
         } else {
-            val primary = scopedNodes.filter { node ->
-                !node.isArchived && (node.isOnline || node.isConnecting || node.pendingHostKey != null || node.machineName == null)
+            val hostSnap = activeHubNode.hostSnapshot
+            val hostNodes = allNodes.filter { it.hostId == activeHubNode.hostId }
+            val directParentByMachine = HashMap<String, String?>()
+            val coreIdToLabel = HashMap<String, String>()
+            val entryHubLabel = hostSnap.config.label.ifBlank { hostSnap.coreName.ifBlank { hostSnap.config.host } }
+            val entryCoreId = hostSnap.coreId.takeIf { it.isNotBlank() }
+            if (entryCoreId != null) coreIdToLabel[entryCoreId] = entryHubLabel
+            for (m in hostSnap.machines) {
+                if (!m.id.isNullOrBlank() && m.name.isNotBlank()) coreIdToLabel.putIfAbsent(m.id!!, m.name)
             }
-            // Global shelf across all hosts (matching desktop "归档代表的是全设备，不需要分类")
-            val shelf = allNodes.filter { node ->
-                node.machineName != null && (node.isArchived || (!node.isOnline && !node.isConnecting))
-            }.sortedWith(
-                compareBy<MachineNode> { if (it.isArchived) 0 else 1 }
-                    .thenBy { it.displayName.lowercase() },
+            for (hn in hostNodes) {
+                val mn = hn.machineName ?: continue
+                val parentM = hostNodes.find { it.id == hn.directParentId }?.machineName
+                directParentByMachine[mn] = parentM
+            }
+            val scopeName = activeHubNode.machineName
+            val scopeParentName = directParentByMachine[scopeName]
+            val scopeMap = PeerSignatureParser.resolveScopeNeighborMap(
+                scopeMachineName = scopeName,
+                allMachines = hostSnap.machines,
+                entryCoreId = entryCoreId,
+                directParentByMachine = directParentByMachine,
+                neighborsByMachine = state.neighborsByHost[activeHubNode.hostId].orEmpty(),
+                livePeerLinks = state.peerLinksByHost[activeHubNode.hostId].orEmpty(),
             )
-            primary to shelf
+            val peers = hostNodes.mapNotNull { n ->
+                if (n.id == activeHubNode.id) return@mapNotNull null
+                val peerMeta = scopeMap[n.machineName] ?: return@mapNotNull null
+                val cardMeta = PeerSignatureParser.resolveScopeCardMeta(
+                    machineName = n.machineName,
+                    label = n.displayName,
+                    entryHubLabel = entryHubLabel,
+                    entryCoreId = entryCoreId,
+                    coreIdToLabel = coreIdToLabel,
+                    scopeParentName = scopeParentName,
+                    endpoint = n.endpoint,
+                    peerMeta = peerMeta,
+                )
+                n.copy(scopeMeta = cardMeta)
+            }
+            listOf(activeHubNode) + peers
         }
     }
 
@@ -471,6 +480,34 @@ fun SpacesScreen(
             }
 
             if (state.hosts.isNotEmpty()) {
+                Box(
+                    modifier = Modifier
+                        .size(34.dp)
+                        .clip(CircleShape)
+                        .clickable { onOpenTopology(activeHubNode?.hostId, null) },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        painter = painterResource(R.drawable.ic_topology),
+                        contentDescription = "HC 网络拓扑",
+                        tint = if (state.activePeerLinkCount > 0) {
+                            if (state.hasExpiringPeerLink) c.working else c.done
+                        } else {
+                            c.muted
+                        },
+                        modifier = Modifier.size(18.dp),
+                    )
+                    if (state.activePeerLinkCount > 0) {
+                        Box(
+                            modifier = Modifier
+                                .align(Alignment.TopEnd)
+                                .padding(top = 5.dp, end = 5.dp)
+                                .size(6.dp)
+                                .clip(CircleShape)
+                                .background(if (state.hasExpiringPeerLink) c.working else c.done),
+                        )
+                    }
+                }
                 HeaderGlyphButton(
                     icon = if (searchOpen) Icons.Rounded.Close else Icons.Rounded.Search,
                     description = "搜索设备或终端",
@@ -551,7 +588,7 @@ fun SpacesScreen(
         // 2. True Flat Virtualized 120Hz Tree (Zero Jitter, Zero Off-Screen Frame Spikes!)
         if (state.hosts.isEmpty()) {
             EmptySpacesWelcome(onAddHost = onAddHost)
-        } else if (primaryNodes.isEmpty() && shelvedNodes.isEmpty()) {
+        } else if (primaryNodes.isEmpty()) {
             Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                 Text("没有匹配的节点或终端", color = c.dim, fontSize = 13.5.sp)
             }
@@ -561,12 +598,10 @@ fun SpacesScreen(
             val collapsedSingleSnapshot = collapsedSingleSpaces.toMap()
             val flatRows = remember(
                 primaryNodes,
-                shelvedNodes,
                 state.expandedMachineIds,
                 state.expandedSpaceIds,
                 expandedSubSnapshot,
                 collapsedSingleSnapshot,
-                shelfOpen,
                 query,
             ) {
                 buildList<NodeTreeRow>(primaryNodes.size * 3) {
@@ -642,15 +677,6 @@ fun SpacesScreen(
                                         }
                                     }
                                 }
-                            }
-                        }
-                    }
-
-                    if (shelvedNodes.isNotEmpty()) {
-                        add(NodeTreeRow.ShelfHeader(count = shelvedNodes.size, open = shelfOpen))
-                        if (shelfOpen) {
-                            shelvedNodes.forEach { shelved ->
-                                add(NodeTreeRow.ShelfEntry(node = shelved))
                             }
                         }
                     }
@@ -745,103 +771,6 @@ fun SpacesScreen(
                                 },
                                 modifier = rowAnimModifier,
                             )
-                        }
-                        is NodeTreeRow.ShelfHeader -> {
-                            Row(
-                                modifier = rowAnimModifier
-                                    .fillMaxWidth()
-                                    .padding(start = 14.dp, end = 14.dp, top = 14.dp, bottom = 4.dp)
-                                    .clip(RoundedCornerShape(9.dp))
-                                    .clickable { shelfOpen = !shelfOpen }
-                                    .padding(horizontal = 8.dp, vertical = 8.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(7.dp),
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Rounded.Archive,
-                                    contentDescription = null,
-                                    tint = c.dim,
-                                    modifier = Modifier.size(14.dp),
-                                )
-                                Text(
-                                    text = "收纳架 · ${row.count}",
-                                    color = c.dim,
-                                    fontSize = 12.sp,
-                                    fontWeight = FontWeight.Medium,
-                                    modifier = Modifier.weight(1f),
-                                )
-                                Icon(
-                                    imageVector = if (row.open) Icons.Rounded.ExpandMore else Icons.Rounded.ChevronRight,
-                                    contentDescription = null,
-                                    tint = c.dim,
-                                    modifier = Modifier.size(16.dp),
-                                )
-                            }
-                        }
-                        is NodeTreeRow.ShelfEntry -> {
-                            val item = row.node
-                            Row(
-                                modifier = rowAnimModifier
-                                    .fillMaxWidth()
-                                    .padding(horizontal = 14.dp, vertical = 1.dp)
-                                    .clip(RoundedCornerShape(8.dp))
-                                    .clickable { actionTargetNode = item }
-                                    .padding(horizontal = 10.dp, vertical = 9.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(10.dp),
-                            ) {
-                                Icon(
-                                    painter = painterResource(item.kind.iconRes),
-                                    contentDescription = null,
-                                    tint = c.dim.copy(alpha = 0.7f),
-                                    modifier = Modifier.size(16.dp),
-                                )
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Row(
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                    ) {
-                                        Text(
-                                            item.displayName,
-                                            color = c.muted,
-                                            fontSize = 13.5.sp,
-                                            fontWeight = FontWeight.Medium,
-                                        )
-                                        Box(
-                                            modifier = Modifier
-                                                .size(5.5.dp)
-                                                .clip(CircleShape)
-                                                .background(if (item.isOnline) c.done else c.dim.copy(alpha = 0.45f)),
-                                        )
-                                    }
-                                    Text(
-                                        text = if (item.hopChain.isNotEmpty()) {
-                                            "↳ ${item.hopChain.joinToString(" › ")} · ${item.endpoint}"
-                                        } else {
-                                            item.endpoint
-                                        },
-                                        color = c.dim,
-                                        fontSize = 11.sp,
-                                        fontFamily = FontFamily.Monospace,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
-                                }
-                                if (item.isArchived) {
-                                    Text(
-                                        text = "移回",
-                                        color = c.accent,
-                                        fontSize = 11.5.sp,
-                                        fontWeight = FontWeight.Medium,
-                                        modifier = Modifier
-                                            .clip(RoundedCornerShape(6.dp))
-                                            .clickable { onToggleMachineArchived(item.id) }
-                                            .padding(horizontal = 6.dp, vertical = 3.dp),
-                                    )
-                                } else {
-                                    Text("离线", color = c.dim, fontSize = 11.sp)
-                                }
-                            }
                         }
                     }
                 }
@@ -965,17 +894,21 @@ fun SpacesScreen(
                         actionTargetNode = null
                         onSpawnShell(node.hostId, node.machineName, null)
                     }
+                    SheetActionRow(Icons.Rounded.Hub, "HC 拓扑 / 反向发现…", c.accent) {
+                        actionTargetNode = null
+                        onOpenTopology(node.hostId, node.machineName ?: "local")
+                    }
                     SheetActionRow(Icons.Rounded.Speed, "立即测速 (Core RPC)", c.foreground) {
                         actionTargetNode = null
                         onProbeMachineRtt(node.hostId, node.machineName)
                     }
                 }
-                if (node.hasDirectChildren) {
-                    val hubScope = SpaceScopeFilter.Hub(node.id)
-                    val inHubScope = activeScope == hubScope
+                val hubScope = SpaceScopeFilter.Hub(node.id)
+                val inHubScope = activeScope == hubScope
+                if (allNodes.size >= 2) {
                     SheetActionRow(
                         Icons.Rounded.Hub,
-                        if (inHubScope) "切回全部节点视角" else "聚焦 ${node.displayName} 下游视角",
+                        if (inHubScope) "切回全部节点视角" else "聚焦 ${node.displayName} 一级视角",
                         c.foreground,
                     ) {
                         activeScope = if (inHubScope) SpaceScopeFilter.All else hubScope
@@ -989,16 +922,6 @@ fun SpacesScreen(
                 ) {
                     onToggleMachinePinned(node.id)
                     actionTargetNode = null
-                }
-                if (node.machineName != null) {
-                    SheetActionRow(
-                        if (node.isArchived) Icons.Rounded.Unarchive else Icons.Rounded.Archive,
-                        if (node.isArchived) "移回主列表" else "移入收纳架",
-                        c.foreground,
-                    ) {
-                        onToggleMachineArchived(node.id)
-                        actionTargetNode = null
-                    }
                 }
                 if (node.endpoint.isNotBlank()) {
                     SheetActionRow(Icons.Rounded.ContentCopy, "复制连接地址", c.foreground) {
@@ -1153,7 +1076,7 @@ fun SpacesScreen(
     // ---- Apple N-Hop Perspective Tree Dropdown Sheet (`选择视角`) ----
     if (scopePickerOpen) {
         val totalVisibleCount = remember(allNodes) {
-            allNodes.count { !it.isArchived && (it.isOnline || it.isConnecting || it.pendingHostKey != null || it.machineName == null) }
+            allNodes.count { it.isOnline || it.isConnecting || it.pendingHostKey != null || it.machineName == null }
         }
         ModalBottomSheet(
             onDismissRequest = { scopePickerOpen = false },
@@ -1638,10 +1561,17 @@ private fun MachineHeaderItem(
         label = "machine-divider-alpha",
     )
 
+    val calmOfflineAlpha = if (!node.isOnline && !node.isConnecting && node.pendingHostKey == null && !expanded) 0.68f else 1f
+    val isReverseVisual = node.scopeMeta.isReverse || node.isInboundReverse
+    val avatarIconRes = if (isReverseVisual) R.drawable.ic_reverse_relay else node.kind.iconRes
+    val reverseAccent = if (node.scopeMeta.isLocalOwned) c.done else c.cyan
+    val dedupForwardEndpoint = node.endpoint.takeUnless { it.equals(node.displayName, ignoreCase = true) }.orEmpty()
+
     Column(
         modifier = modifier
             .fillMaxWidth()
-            .padding(horizontal = 8.dp),
+            .padding(horizontal = 8.dp)
+            .graphicsLayer { alpha = calmOfflineAlpha },
     ) {
         Row(
             modifier = Modifier
@@ -1664,8 +1594,8 @@ private fun MachineHeaderItem(
             horizontalArrangement = Arrangement.spacedBy(13.dp),
         ) {
             DeviceAvatar(
-                iconRes = node.kind.iconRes,
-                contentDescription = node.kind.label,
+                iconRes = avatarIconRes,
+                contentDescription = if (isReverseVisual) "REVERSE" else node.kind.label,
                 expanded = expanded,
                 isConnecting = node.isConnecting,
                 dotColor = dotColor,
@@ -1693,11 +1623,62 @@ private fun MachineHeaderItem(
                 }
 
                 when {
+                    node.scopeMeta.isReverse -> {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            Icon(
+                                painter = painterResource(R.drawable.ic_reverse_hop),
+                                contentDescription = null,
+                                tint = reverseAccent.copy(alpha = 0.92f),
+                                modifier = Modifier.size(11.5.dp),
+                            )
+                            Text(
+                                text = buildAnnotatedString {
+                                    withStyle(SpanStyle(color = c.muted)) {
+                                        append(node.scopeMeta.viaAnchor)
+                                    }
+                                    if (node.scopeMeta.detailText.isNotBlank()) {
+                                        withStyle(SpanStyle(color = c.dim.copy(alpha = 0.55f))) {
+                                            append(" · ")
+                                        }
+                                        withStyle(SpanStyle(color = c.dim)) {
+                                            append(node.scopeMeta.detailText)
+                                        }
+                                    }
+                                },
+                                fontSize = 11.5.sp,
+                                fontFamily = FontFamily.Monospace,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f, fill = false),
+                            )
+                            if (node.isOnline) {
+                                ClickableRttReadout(
+                                    rttMs = node.rttMs,
+                                    probing = isProbingRtt,
+                                    onClick = onProbeRtt,
+                                )
+                            }
+                        }
+                    }
                     node.hopChain.isEmpty() -> {
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Text(
-                                text = node.endpoint,
-                                color = c.dim,
+                                text = buildAnnotatedString {
+                                    if (node.scopeMeta.diffAlias) {
+                                        withStyle(SpanStyle(color = c.muted)) {
+                                            append(node.scopeMeta.remoteAlias)
+                                        }
+                                        withStyle(SpanStyle(color = c.dim.copy(alpha = 0.55f))) {
+                                            append(" · ")
+                                        }
+                                    }
+                                    withStyle(SpanStyle(color = c.dim)) {
+                                        append(node.endpoint)
+                                    }
+                                },
                                 fontSize = 11.5.sp,
                                 fontFamily = FontFamily.Monospace,
                                 maxLines = 1,
@@ -1721,15 +1702,23 @@ private fun MachineHeaderItem(
                             HopArrows(hopDepth = 1, accentColor = c.dim.copy(alpha = 0.88f))
                             Text(
                                 text = buildAnnotatedString {
+                                    if (node.scopeMeta.diffAlias) {
+                                        withStyle(SpanStyle(color = c.muted)) {
+                                            append(node.scopeMeta.remoteAlias)
+                                        }
+                                        withStyle(SpanStyle(color = c.dim.copy(alpha = 0.55f))) {
+                                            append(" · ")
+                                        }
+                                    }
                                     withStyle(SpanStyle(color = c.muted.copy(alpha = 0.85f))) {
                                         append(node.hopChain[0])
                                     }
-                                    if (node.endpoint.isNotBlank()) {
+                                    if (dedupForwardEndpoint.isNotBlank()) {
                                         withStyle(SpanStyle(color = c.dim.copy(alpha = 0.55f))) {
                                             append(" · ")
                                         }
                                         withStyle(SpanStyle(color = c.dim)) {
-                                            append(node.endpoint)
+                                            append(dedupForwardEndpoint)
                                         }
                                     }
                                 },
@@ -2534,17 +2523,8 @@ private data class PerspectiveHubEntry(
 )
 
 private fun buildPerspectiveHubTree(allNodes: List<MachineNode>): List<PerspectiveHubEntry> {
-    val active = allNodes.filter { !it.isArchived && (it.isOnline || it.isConnecting || it.pendingHostKey != null || it.machineName == null) }
-    val childrenByParent = active.groupBy { it.directParentId }
-    val hubNodes = active.filter { node ->
-        node.machineName == null || !childrenByParent[node.id].isNullOrEmpty()
-    }
-    if (hubNodes.isEmpty()) return emptyList()
-    // Only show dropdown options when there is actually more than 1 perspective (multi-entry or multi-hop)
-    val hubSet = hubNodes.map { it.id }.toSet()
-    val hasMultiLayer = hubNodes.size >= 2 || active.any { it.hopDepth >= 2 }
-    if (!hasMultiLayer) return emptyList()
-
+    if (allNodes.size < 2) return emptyList()
+    val childrenByParent = allNodes.groupBy { it.directParentId }
     val out = mutableListOf<PerspectiveHubEntry>()
     val visited = HashSet<String>()
     fun dfs(node: MachineNode, depth: Int) {
@@ -2552,12 +2532,12 @@ private fun buildPerspectiveHubTree(allNodes: List<MachineNode>): List<Perspecti
         val directKids = childrenByParent[node.id].orEmpty()
         out.add(PerspectiveHubEntry(node = node, depth = depth, layerCount = 1 + directKids.size))
         for (kid in directKids) {
-            if (kid.id in hubSet) dfs(kid, depth + 1)
+            dfs(kid, depth + 1)
         }
     }
-    val roots = hubNodes.filter { it.directParentId == null || it.directParentId !in hubSet }
+    val roots = allNodes.filter { it.directParentId == null }
     roots.forEach { dfs(it, 0) }
-    hubNodes.forEach { if (it.id !in visited) dfs(it, it.hopDepth) }
+    allNodes.forEach { if (it.id !in visited) dfs(it, it.hopDepth) }
     return out
 }
 
@@ -2578,17 +2558,43 @@ private fun buildFlatMachineNodes(
 
         // Pre-collect federated machines so entry node knows whether it has direct children
         val machineByName = LinkedHashMap<String, MachineInfo>()
-        host.machines.forEach { if (it.name.isNotBlank()) machineByName[it.name] = it }
+        host.machines.forEach { m ->
+            if (m.name.isBlank()) return@forEach
+            val parsed = PeerSignatureParser.parseRelayRouteInfo(m)
+            // Keep permanent machines + live inbound reverse peers; hide dead temporary ghosts
+            if (parsed.peerSig != null && (parsed.peerSig.isExpired() || (!m.isConnected && m.state != "connecting"))) {
+                return@forEach
+            }
+            if (m.temporary && !m.isConnected && m.state != "connecting") return@forEach
+            machineByName[m.name] = m
+        }
         hostTerms.mapNotNull { it.record.machinePrefix }.forEach { name ->
             machineByName.putIfAbsent(name, MachineInfo(name = name, state = "connected"))
         }
 
         val parsedByName = LinkedHashMap<String, Triple<String?, String, Boolean>>()
+        val inboundRevByName = HashSet<String>()
         val nameByTargetOrHost = HashMap<String, String>()
+        val coreIdToMachineName = HashMap<String, String>()
         for ((mName, mInfo) in machineByName) {
-            val parsed = parseRelayRoute(mInfo)
-            parsedByName[mName] = parsed
-            if (!parsed.third) {
+            if (!mInfo.id.isNullOrBlank()) coreIdToMachineName.putIfAbsent(mInfo.id!!, mName)
+        }
+        for ((mName, mInfo) in machineByName) {
+            val info = PeerSignatureParser.parseRelayRouteInfo(mInfo)
+            val isInboundRev = info.peerSig != null || (mInfo.temporary && mInfo.via)
+            if (isInboundRev) inboundRevByName.add(mName)
+            val jump = if (isInboundRev) {
+                PeerSignatureParser.resolveInboundReverseAnchor(
+                    peerSig = info.peerSig,
+                    entryCoreId = host.coreId.takeIf { it.isNotBlank() },
+                    machineCoreId = mInfo.id,
+                    byCoreId = coreIdToMachineName,
+                )
+            } else {
+                info.jumpHint
+            }
+            parsedByName[mName] = Triple(jump, info.destination, info.isRelayed)
+            if (!info.isRelayed) {
                 if (mInfo.target.isNotBlank()) nameByTargetOrHost[mInfo.target.trim()] = mName
                 if (mInfo.host.isNotBlank()) nameByTargetOrHost[mInfo.host.trim()] = mName
             }
@@ -2640,7 +2646,6 @@ private fun buildFlatMachineNodes(
                     defaultKind = rootDefaultKind,
                     kind = rootKind,
                     isPinned = rootProf?.pinned == true,
-                    isArchived = false,
                     hasCustomProfile = rootProf != null && !rootProf.isDefault,
                     hasDirectChildren = directNames.isNotEmpty(),
                     rttMs = host.rttMs,
@@ -2729,7 +2734,6 @@ private fun buildFlatMachineNodes(
                         defaultKind = defaultKind,
                         kind = effectiveKind,
                         isPinned = prof?.pinned == true,
-                        isArchived = prof?.archived == true,
                         hasCustomProfile = prof != null && !prof.isDefault,
                         hasDirectChildren = !relayedByJump[mName].isNullOrEmpty(),
                         rttMs = host.machineRtts[mName],
@@ -2737,6 +2741,7 @@ private fun buildFlatMachineNodes(
                         isOnline = online,
                         isConnecting = connecting,
                         isRelayed = isRelayed,
+                        isInboundReverse = mName in inboundRevByName,
                         pendingHostKey = null,
                         errorText = if (!online && !connecting) mInfo.why else null,
                         spaces = mSpaces,
@@ -2753,8 +2758,8 @@ private fun buildFlatMachineNodes(
     }
 
     // Surface pinned machines cleanly at the top while preserving topological adjacency among the rest
-    val pinned = rawNodes.filter { it.isPinned && !it.isArchived }
-    val rest = rawNodes.filterNot { it.isPinned && !it.isArchived }
+    val pinned = rawNodes.filter { it.isPinned }
+    val rest = rawNodes.filterNot { it.isPinned }
     return pinned + rest
 }
 
@@ -2803,15 +2808,6 @@ private fun groupIntoSpaces(
 }
 
 private fun parseRelayRoute(m: MachineInfo): Triple<String?, String, Boolean> {
-    val raw = m.target.trim()
-    if (raw.startsWith("anytime-via ")) {
-        val parts = raw.split(Regex("\\s+")).filter { it.isNotBlank() }
-        if (parts.size >= 3) return Triple(parts[1], parts[2], true)
-    }
-    if (raw.contains("relay-ssh.sh")) {
-        val quoted = Regex("'([^']+)'").findAll(raw).map { it.groupValues[1] }.toList()
-        if (quoted.size >= 3) return Triple(quoted[1], quoted[2], true)
-    }
-    val dest = raw.ifBlank { m.host }
-    return Triple(null, dest, m.via)
+    val parsed = PeerSignatureParser.parseRelayRouteInfo(m)
+    return Triple(parsed.jumpHint, parsed.destination, parsed.isRelayed)
 }
