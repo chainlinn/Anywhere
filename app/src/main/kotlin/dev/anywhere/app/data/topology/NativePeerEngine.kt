@@ -88,10 +88,8 @@ class NativePeerEngine(context: Context) {
         if (client.isClosed || !client.hello.hasMethod("machine.exec")) {
             return PeerActionResult(ok = false, error = "当前中枢未连接")
         }
-        val cleanAlias = request.alias.trim().ifBlank {
-            if (request.provider == "local") "hub" else request.provider
-        }
-        if (!PeerSignatureParser.isValidHcName(cleanAlias)) {
+        val cleanAlias = request.alias.trim()
+        if (cleanAlias.isNotEmpty() && !PeerSignatureParser.isValidHcName(cleanAlias)) {
             return PeerActionResult(ok = false, error = "别名需为 1-32 位字母/数字/.-_")
         }
         if (!PeerSignatureParser.isValidHcName(request.consumer)) {
@@ -245,13 +243,15 @@ class NativePeerEngine(context: Context) {
                 "${PeerSignatureParser.shellSingleQuote(alias)} " +
                 "${PeerSignatureParser.shellSingleQuote(peerId.orEmpty())} " +
                 PeerSignatureParser.shellSingleQuote(tagPrefix)
+        val targetMachine = consumerMachine.takeUnless { it == "local" }
+        val displayConsumer = if (targetMachine == null) "入口中枢" else consumerMachine
         val res = runCatching {
-            client.execOnMachine(argv = listOf("/bin/sh", "-c", sh), onMachine = consumerMachine, timeoutSec = 14.0)
+            client.execOnMachine(argv = listOf("/bin/sh", "-c", sh), onMachine = targetMachine, timeoutSec = 14.0)
         }.getOrElse { return Result.failure(it) }
         return when (res.code) {
             0 -> Result.success(Unit)
             3 -> Result.failure(IllegalStateException("远端设备「$alias」归属已变更，已中止移除"))
-            else -> Result.failure(IllegalStateException("未能从 $consumerMachine 移除设备「$alias」"))
+            else -> Result.failure(IllegalStateException("未能从 $displayConsumer 移除设备「$alias」"))
         }
     }
 

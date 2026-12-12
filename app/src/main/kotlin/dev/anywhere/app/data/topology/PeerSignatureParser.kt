@@ -233,6 +233,21 @@ object PeerSignatureParser {
         return ParsedRelayRoute(jumpHint = null, destination = dest, isRelayed = m.via)
     }
 
+    /** True when a local `hc` machine entry is an inbound reverse HC peer (Anywhere, Anytime, or legacy `--temp --via`). */
+    fun isInboundReverseMachine(m: MachineInfo): Boolean {
+        if (!m.via) return false
+        return m.temporary || parsePeerSignature(m.target) != null
+    }
+
+    /** True when an inbound reverse machine on the entry hub is live and not TTL-expired. */
+    fun isLiveInboundReverseMachine(m: MachineInfo, nowMs: Long = System.currentTimeMillis()): Boolean {
+        if (!isInboundReverseMachine(m)) return false
+        if (!m.isConnected && m.state != "connecting") return false
+        val sig = parsePeerSignature(m.target)
+        if (sig?.isExpired(nowMs) == true) return false
+        return true
+    }
+
     /**
      * Resolves which local transit hop an inbound reverse HC machine physically traversed:
      * 1. Explicit `*_PEER_VIA` jump host Core ID
@@ -277,15 +292,17 @@ object PeerSignatureParser {
         val byName = HashMap<String, MachineInfo>()
         for (m in allMachines) {
             if (m.name.isBlank()) continue
+            val isInbound = isInboundReverseMachine(m)
+            if (m.temporary || isInbound) continue
             byName[m.name] = m
-            if (!m.id.isNullOrBlank() && !m.temporary) {
+            if (!m.id.isNullOrBlank()) {
                 byCoreId.putIfAbsent(m.id!!, m.name)
             }
         }
 
         // 1. Managed forward bridged children parented by scopeMachineName
         for (m in allMachines) {
-            if (m.name.isBlank() || m.name == scopeMachineName) continue
+            if (m.name.isBlank() || m.name == scopeMachineName || m.temporary || isInboundReverseMachine(m)) continue
             if (directParentByMachine[m.name] == scopeMachineName) {
                 val parsed = parseRelayRouteInfo(m)
                 out[m.name] = ScopePeerMeta(
@@ -303,6 +320,8 @@ object PeerSignatureParser {
         // 2. Read-only probed 1st-hop neighbors from scopeMachineName's own `hc machine ls`
         val probed = neighborsByMachine[scopeMachineName]?.neighbors.orEmpty()
         for (nb in probed) {
+            // Scope view shows ONLY real 1st-hop direct machines (+ live reverse HC peers), never 2-hop `via` relays!
+            if (nb.via && !nb.isReversePeer) continue
             val targetKey: String? = when {
                 !entryCoreId.isNullOrBlank() && nb.coreId == entryCoreId -> null
                 !nb.coreId.isNullOrBlank() && nb.coreId in byCoreId -> byCoreId.getValue(nb.coreId)

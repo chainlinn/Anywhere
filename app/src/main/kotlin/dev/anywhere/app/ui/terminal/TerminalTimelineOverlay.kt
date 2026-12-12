@@ -32,7 +32,9 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -60,6 +62,7 @@ import dev.anywhere.app.ui.timeline.TimelineBriefCard
 import dev.anywhere.app.ui.timeline.TimelineCandidateSheet
 import dev.anywhere.app.ui.timeline.TimelineUnboundOrShellCard
 import dev.anywhere.app.ui.timeline.copyTextToClipboard
+import kotlinx.coroutines.delay
 
 /**
  * In-terminal 1v1 Timeline peek overlay sharing the exact same Heartbeat & Brief components as Tab 0.
@@ -81,18 +84,34 @@ fun TerminalTimelineOverlay(
     var briefCollapsed by remember(timeline?.globalKey) { mutableStateOf(false) }
     var expandedToolIds by remember(timeline?.globalKey, timeline?.sessionId) { mutableStateOf(emptySet<String>()) }
     var expandedTextIds by remember(timeline?.globalKey, timeline?.sessionId) { mutableStateOf(emptySet<String>()) }
+    var clockTickMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
 
     BackHandler(onBack = onClose)
+
+    // Gentle live heartbeat refresh while the in-terminal 1v1 Timeline overlay is open
+    LaunchedEffect(timeline?.globalKey, targetStatus) {
+        val intervalMs = if (targetStatus == "working" || targetStatus == "blocked" || targetStatus == "error") {
+            4_500L
+        } else {
+            12_000L
+        }
+        while (true) {
+            delay(intervalMs)
+            clockTickMs = System.currentTimeMillis()
+            onRefresh(false)
+        }
+    }
 
     val ui = timeline ?: TerminalTimelineUi(globalKey = "", isLoading = true)
     val isUnboundOrShell = ui.binding == "unbound" || ui.binding == "unsupported"
     val canPickCandidate = ui.candidates.isNotEmpty() || !ui.pinnedPath.isNullOrBlank()
-    val rows = remember(ui.turns, targetStatus, ui.startedAtMs) {
+    val rows = remember(ui.turns, targetStatus, ui.startedAtMs, clockTickMs) {
         if (isUnboundOrShell) emptyList()
         else TimelineEngine.buildReverseHeartbeatRows(
             turns = ui.turns,
             targetStatus = targetStatus,
             startedAtMs = ui.startedAtMs,
+            nowMs = clockTickMs,
         )
     }
 
@@ -294,6 +313,37 @@ fun TerminalTimelineOverlay(
                                     onToggleCollapse = { briefCollapsed = !briefCollapsed },
                                     onRefreshAi = { onRefresh(true) },
                                     onShowToast = onShowToast,
+                                )
+                            }
+                        }
+                    }
+
+                    if (!ui.activeToolSummary.isNullOrBlank()) {
+                        item(key = "ov-active-tool") {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(bottom = 8.dp)
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(c.working.copy(alpha = 0.11f))
+                                    .border(0.5.dp, c.working.copy(alpha = 0.28f), RoundedCornerShape(10.dp))
+                                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(7.dp),
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(6.5.dp)
+                                        .clip(CircleShape)
+                                        .background(c.working),
+                                )
+                                Text(
+                                    text = "执行中 · ${ui.activeToolSummary}",
+                                    color = c.foreground,
+                                    fontSize = 11.5.sp,
+                                    fontFamily = FontFamily.Monospace,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
                                 )
                             }
                         }

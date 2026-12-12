@@ -15,6 +15,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectTransformGestures
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -53,6 +54,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -62,6 +64,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.PathEffect
@@ -72,6 +75,7 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
@@ -80,7 +84,6 @@ import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.anywhere.app.R
@@ -105,12 +108,12 @@ private data class PeerDraftUi(
 )
 
 /**
- * Mobile-First 120Hz Apple Smoked-Glass Spatial HC Topology Overlay:
- * - Vertical tiered pannable/pinch-zoomable canvas (Entry Hub -> Direct -> Bridged/Anchored)
- * - 4 semantic edge layers: structural solid S-curves, real permanent cross/reverse edges,
- *   local-owned green/amber dashed reverse arcs, and cross-client synced cyan dashed arcs
- * - 1-hand Tap-to-Link (tap source -> tap target, smart auto-flip on forward edges)
- * - Mutually exclusive Apple Liquid-Glass bottom sheets (Draft / Local Inspector / External Synced Inspector)
+ * Mobile-First 120Hz Apple Spatial HC Topology Overlay:
+ * - Portrait-tuned Center-Outward Star-of-Stars layout with concentric orbital guide rings & 6-pass repulsion
+ * - 4 semantic rim-trimmed obstacle-aware edge layers: structural spokes, permanent 1st-hop cross edges,
+ *   local-owned green/amber dashed reverse arcs, and cross-client/inbound cyan dashed arcs
+ * - 1-hand Tap-to-Link (tap source -> tap target, smart auto-flip on forward edges, enlarged pill touch zones)
+ * - Mutually exclusive Apple Liquid-Glass bottom sheets (Draft / Local Inspector / External & Inbound Inspector)
  */
 @Composable
 fun TopologyOverlayScreen(
@@ -149,12 +152,13 @@ fun TopologyOverlayScreen(
     var statusNotice by remember { mutableStateOf<String?>(null) }
     var errorNotice by remember { mutableStateOf<String?>(null) }
     var nowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
+    var expiryEpoch by remember(selectedHostId) { mutableIntStateOf(0) }
 
-    // 2D camera state for smooth pan & pinch-zoom
+    // 2D camera state for smooth pan & pinch-zoom (auto-reframes on async discovery until user pans/zooms)
     var zoom by remember(selectedHostId) { mutableFloatStateOf(1f) }
     var panX by remember(selectedHostId) { mutableFloatStateOf(0f) }
     var panY by remember(selectedHostId) { mutableFloatStateOf(0f) }
-    var initializedCamera by remember(selectedHostId) { mutableStateOf(false) }
+    var userInteractedCamera by remember(selectedHostId) { mutableStateOf(false) }
 
     BackHandler {
         when {
@@ -172,7 +176,7 @@ fun TopologyOverlayScreen(
         }
     }
 
-    // Periodic 1s countdown tick + 4s peer refresh + 12s neighbor refresh while topology is open
+    // Periodic 1s countdown tick + 4s peer refresh + 12s neighbor/machines refresh while topology is open
     LaunchedEffect(selectedHostId) {
         val hid = selectedHostId ?: return@LaunchedEffect
         onRefreshHost(hid, false)
@@ -229,9 +233,17 @@ fun TopologyOverlayScreen(
         val neighbors = state.neighborsByHost[activeHost.config.id].orEmpty()
         val capability = state.peerCapabilityByHost[activeHost.config.id]
 
-        val graph = remember(activeHost, liveLinks, neighbors, nowMs / 10_000L) {
+        val graph = remember(activeHost, liveLinks, neighbors, expiryEpoch) {
             TopologyGraphLayout.build(activeHost, liveLinks, neighbors, nowMs)
         }
+        // Trigger exact graph rebuild only when a timed peer link actually reaches expiry (0 wasted periodic rebuilds!)
+        val nextExp = graph.nextExpiryMs
+        LaunchedEffect(nextExp, nowMs) {
+            if (nextExp != null && nowMs >= nextExp) {
+                expiryEpoch++
+            }
+        }
+
         val selectedLink = selectedLinkId?.let { id -> graph.liveLinks.find { it.linkId == id } }
         val selectedExt = selectedExtId?.let { id -> graph.externalPeers.find { it.extId == id } }
         val onlineCount = remember(graph.nodes) { graph.nodes.count { it.connected } }
@@ -306,9 +318,10 @@ fun TopologyOverlayScreen(
                     )
                 }
 
-                if (graph.liveLinks.isNotEmpty()) {
+                // Emergency Disconnect All / Abort In-Flight Mount (never blocked by `busy`!)
+                if (graph.liveLinks.isNotEmpty() || busy) {
                     Text(
-                        text = "全断",
+                        text = if (graph.liveLinks.isNotEmpty()) "全断" else "中止挂载",
                         color = c.blocked,
                         fontSize = 11.5.sp,
                         fontWeight = FontWeight.Medium,
@@ -318,6 +331,7 @@ fun TopologyOverlayScreen(
                             .border(0.6.dp, c.blocked.copy(alpha = 0.35f), CircleShape)
                             .clickable {
                                 onDisconnectAllPeers(activeHost.config.id) { msg ->
+                                    busy = false
                                     selectedLinkId = null
                                     statusNotice = msg
                                 }
@@ -372,7 +386,7 @@ fun TopologyOverlayScreen(
                                 )
                                 .clickable {
                                     selectedHostId = h.config.id
-                                    initializedCamera = false
+                                    userInteractedCamera = false
                                 }
                                 .padding(horizontal = 10.dp, vertical = 5.dp),
                             verticalAlignment = Alignment.CenterVertically,
@@ -406,7 +420,7 @@ fun TopologyOverlayScreen(
 
             HorizontalDivider(thickness = 0.6.dp, color = c.border)
 
-            // 2. 120Hz Interactive Vertical Spatial Canvas (Pan + Pinch-Zoom + 1-Tap Center)
+            // 2. 120Hz Interactive Spatial Star-of-Stars Canvas (Pan + Pinch-Zoom + Auto-Fit + 1-Tap Center)
             BoxWithConstraints(
                 modifier = Modifier
                     .weight(1f)
@@ -419,20 +433,19 @@ fun TopologyOverlayScreen(
                 val canvasHPx = with(density) { graph.canvasHeight.dp.toPx() }
 
                 fun fitCamera() {
-                    val s = minOf(viewW / canvasWPx, viewH / canvasHPx, 1.05f).coerceIn(0.55f, 1.35f)
+                    val s = minOf(viewW / canvasWPx, viewH / canvasHPx, 1.05f).coerceIn(0.45f, 1.35f)
                     zoom = s
                     panX = (viewW - canvasWPx * s) / 2f
-                    panY = ((viewH - canvasHPx * s) / 2f).coerceAtLeast(16f)
+                    panY = (viewH - canvasHPx * s) / 2f
                 }
 
-                LaunchedEffect(selectedHostId, viewW, viewH, canvasWPx, canvasHPx) {
-                    if (!initializedCamera && viewW > 1f && viewH > 1f) {
+                // Automatically refit whenever viewport or graph bounds expand until user manually pans/zooms
+                LaunchedEffect(selectedHostId, viewW, viewH, canvasWPx, canvasHPx, userInteractedCamera) {
+                    if (!userInteractedCamera && viewW > 1f && viewH > 1f) {
                         fitCamera()
-                        initializedCamera = true
                     }
                 }
 
-                // World container transformed cleanly via graphicsLayer (0 recompositions during pan/zoom!)
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
@@ -448,8 +461,9 @@ fun TopologyOverlayScreen(
                         }
                         .pointerInput(selectedHostId) {
                             detectTransformGestures { centroid, pan, gestureZoom, _ ->
+                                userInteractedCamera = true
                                 val oldZoom = zoom
-                                val nextZoom = (oldZoom * gestureZoom).coerceIn(0.50f, 2.2f)
+                                val nextZoom = (oldZoom * gestureZoom).coerceIn(0.42f, 2.3f)
                                 val ratio = nextZoom / oldZoom
                                 panX = centroid.x - (centroid.x - panX) * ratio + pan.x
                                 panY = centroid.y - (centroid.y - panY) * ratio + pan.y
@@ -459,6 +473,42 @@ fun TopologyOverlayScreen(
                 ) {
                     val dpScale = density.density
                     val focalKey = linkSourceKey ?: draft?.consumerKey
+                    val focalNodeObj = focalKey?.let { graph.byKey[it] }
+                    val focalReverseAnchor = when {
+                        selectedExt?.viaAnchorKey != null -> selectedExt.viaAnchorKey
+                        focalNodeObj?.isInboundReverse == true &&
+                            focalNodeObj.reverseAnchorKey != null &&
+                            focalNodeObj.reverseAnchorKey != "local" -> focalNodeObj.reverseAnchorKey
+                        else -> null
+                    }
+
+                    // Precompute obstacle-aware arcs once per render pass so Canvas & Pills stay 100% synced
+                    val crossArcs = remember(graph) {
+                        graph.realCrossEdges.mapIndexed { idx, e ->
+                            val hasRev = "${e.to.key}->${e.from.key}" in graph.liveDirectedEdges
+                            TopologyGraphLayout.computeCrossArc(e.from, e.to, graph.nodes, hasRev, idx)
+                        }
+                    }
+                    val peerArcs = remember(graph) {
+                        graph.liveLinks.mapIndexed { idx, link ->
+                            val from = graph.byKey[link.consumer.machine]
+                            val to = graph.byKey[link.provider.machine]
+                            if (from != null && to != null) {
+                                TopologyGraphLayout.computePeerArc(from, to, graph.nodes, idx)
+                            } else {
+                                null
+                            }
+                        }
+                    }
+                    val externalArcs = remember(graph) {
+                        graph.externalPeers.mapIndexed { idx, ext ->
+                            if (ext.viaAnchorKey != null) {
+                                TopologyGraphLayout.computeRadialArc(ext.from, ext.to, lift = 0f, endPad = 7f)
+                            } else {
+                                TopologyGraphLayout.computePeerArc(ext.from, ext.to, graph.nodes, graph.liveLinks.size + idx)
+                            }
+                        }
+                    }
 
                     Box(
                         modifier = Modifier
@@ -471,35 +521,53 @@ fun TopologyOverlayScreen(
                                 scaleY = zoom
                             },
                     ) {
-                        // Layer A: All 4 Edge Layers rendered in a single GPU Canvas
+                        val ringPrimaryCol = c.foreground.copy(alpha = if (c.isDark) 0.07f else 0.09f)
+                        val ringSecondaryCol = c.foreground.copy(alpha = if (c.isDark) 0.045f else 0.06f)
                         val structBase = c.foreground.copy(alpha = if (c.isDark) 0.22f else 0.26f)
                         val structDim = c.foreground.copy(alpha = if (c.isDark) 0.08f else 0.11f)
                         val structOffline = c.foreground.copy(alpha = 0.09f)
 
+                        // Layer A: Orbital Guide Rings + All 4 Edge Layers in a single GPU Canvas
                         Canvas(modifier = Modifier.fillMaxSize()) {
-                            // 1. Structural tree edges
-                            for (e in graph.structuralEdges) {
-                                val arc = TopologyGraphLayout.computeStructuralArc(e.from, e.to)
-                                val isFocalOut = focalKey != null && e.from.key == focalKey && e.connected
-                                val col = when {
-                                    !e.connected -> structOffline
-                                    e.isInboundReverse -> c.cyan.copy(alpha = if (isFocalOut) 0.95f else 0.65f)
-                                    isFocalOut -> c.accent
-                                    focalKey != null -> structDim
-                                    else -> structBase
-                                }
-                                drawTopoArc(
-                                    arc = arc,
-                                    scale = dpScale,
-                                    color = col,
-                                    strokePx = (if (isFocalOut) 2.0f else 1.35f) * dpScale,
-                                    dashed = e.isInboundReverse,
+                            // 0. Subtle concentric dashed orbital guide rings
+                            val ringDash = PathEffect.dashPathEffect(floatArrayOf(4f * dpScale, 6f * dpScale))
+                            for (ring in graph.orbitRings) {
+                                drawOval(
+                                    color = if (ring.primary) ringPrimaryCol else ringSecondaryCol,
+                                    topLeft = Offset((ring.cx - ring.rx) * dpScale, (ring.cy - ring.ry) * dpScale),
+                                    size = Size(ring.rx * 2f * dpScale, ring.ry * 2f * dpScale),
+                                    style = Stroke(width = 1f * dpScale, pathEffect = ringDash),
                                 )
                             }
 
-                            // 2. Real permanent cross/reverse edges
+                            // 1. Structural permanent radial spokes (with 2-hop inbound first-hop illumination!)
+                            for (e in graph.structuralEdges) {
+                                val arc = TopologyGraphLayout.computeStructuralArc(e.from, e.to)
+                                val isFocalOut = focalKey != null && e.from.key == focalKey && e.connected
+                                val isReverseFirstHop = focalReverseAnchor != null &&
+                                    e.from.key == "local" &&
+                                    e.to.key == focalReverseAnchor &&
+                                    e.connected
+                                val isLit = isFocalOut || isReverseFirstHop
+                                val col = when {
+                                    !e.connected -> structOffline
+                                    isReverseFirstHop -> c.cyan
+                                    isFocalOut -> c.accent
+                                    focalKey != null -> structDim
+                                    else -> structBase
+                                }
+                                drawTopoArc(
+                                    arc = arc,
+                                    scale = dpScale,
+                                    color = col,
+                                    strokePx = (if (isLit) 1.9f else 1.35f) * dpScale,
+                                    dashed = false,
+                                )
+                            }
+
+                            // 2. Real permanent 1st-hop cross/reverse edges
                             graph.realCrossEdges.forEachIndexed { idx, e ->
-                                val arc = TopologyGraphLayout.computeCrossArc(e.from, e.to, graph.canvasWidth, idx)
+                                val arc = crossArcs[idx]
                                 val isFocalOut = focalKey != null && e.from.key == focalKey && e.connected
                                 val col = when {
                                     !e.connected -> structOffline
@@ -511,16 +579,14 @@ fun TopologyOverlayScreen(
                                     arc = arc,
                                     scale = dpScale,
                                     color = col,
-                                    strokePx = (if (isFocalOut) 2.0f else 1.25f) * dpScale,
+                                    strokePx = (if (isFocalOut) 1.9f else 1.25f) * dpScale,
                                     dashed = false,
                                 )
                             }
 
                             // 3. Active local-owned reverse HC peer arcs
                             graph.liveLinks.forEachIndexed { idx, link ->
-                                val from = graph.byKey[link.consumer.machine] ?: return@forEachIndexed
-                                val to = graph.byKey[link.provider.machine] ?: return@forEachIndexed
-                                val arc = TopologyGraphLayout.computePeerArc(from, to, graph.canvasWidth, idx)
+                                val arc = peerArcs[idx] ?: return@forEachIndexed
                                 val rem = link.remainingSec(nowMs)
                                 val isSel = selectedLinkId == link.linkId
                                 val col = when {
@@ -532,26 +598,24 @@ fun TopologyOverlayScreen(
                                     arc = arc,
                                     scale = dpScale,
                                     color = col,
-                                    strokePx = (if (isSel) 2.5f else 1.9f) * dpScale,
+                                    strokePx = (if (isSel) 2.4f else 1.9f) * dpScale,
                                     dashed = true,
                                 )
                             }
 
-                            // 4. Cross-client synced external reverse peer arcs (e.g. desktop Anytime)
+                            // 4. Cross-client synced & inbound reverse HC peer arcs
                             graph.externalPeers.forEachIndexed { idx, ext ->
-                                val arc = TopologyGraphLayout.computePeerArc(
-                                    ext.from,
-                                    ext.to,
-                                    graph.canvasWidth,
-                                    graph.liveLinks.size + idx,
-                                )
+                                val arc = externalArcs[idx]
                                 val isSel = selectedExtId == ext.extId
-                                val col = if (isSel) c.accent else c.cyan
+                                val isFocal = focalKey != null &&
+                                    (focalKey == ext.providerMachine || (ext.viaAnchorKey != null && focalKey == ext.viaAnchorKey))
+                                val baseTone = if (ext.isPeerTagged) c.cyan else c.dim
+                                val col = if (isSel) c.accent else baseTone
                                 drawTopoArc(
                                     arc = arc,
                                     scale = dpScale,
                                     color = col,
-                                    strokePx = (if (isSel) 2.4f else 1.75f) * dpScale,
+                                    strokePx = (if (isSel || isFocal) 2.25f else 1.75f) * dpScale,
                                     dashed = true,
                                 )
                             }
@@ -564,22 +628,24 @@ fun TopologyOverlayScreen(
                                     val arc = TopologyGraphLayout.computePeerArc(
                                         from,
                                         to,
-                                        graph.canvasWidth,
+                                        graph.nodes,
                                         graph.liveLinks.size + graph.externalPeers.size,
                                     )
                                     drawTopoArc(
                                         arc = arc,
                                         scale = dpScale,
                                         color = c.accent,
-                                        strokePx = 2.3f * dpScale,
+                                        strokePx = 2.25f * dpScale,
                                         dashed = true,
                                     )
                                 }
                             }
                         }
 
-                        // Layer B: Frosted Node Cards
+                        // Layer B: Frosted Node Cards (Hub accent prominence + Inbound cyan accent)
                         for (node in graph.nodes) {
+                            val isHub = node.rowTier == 0
+                            val isInbound = node.isInboundReverse
                             val isSource = linkSourceKey == node.key
                             val isDraftConsumer = draft?.consumerKey == node.key
                             val isDraftProvider = draft?.providerKey == node.key
@@ -594,24 +660,32 @@ fun TopologyOverlayScreen(
                             val borderColor = when {
                                 isSource || isDraftConsumer -> c.accent
                                 isDraftProvider -> c.done
-                                isCandidate -> c.accent.copy(alpha = 0.40f)
+                                isCandidate -> c.accent.copy(alpha = 0.45f)
+                                isHub -> c.accent.copy(alpha = if (c.isDark) 0.42f else 0.36f)
+                                isInbound -> c.cyan.copy(alpha = if (c.isDark) 0.42f else 0.36f)
                                 else -> c.border
                             }
                             val cardBg = when {
                                 isSource || isDraftConsumer || isDraftProvider ->
                                     mixColor(c.popover, roleColor, if (c.isDark) 0.16f else 0.10f)
+                                isHub -> mixColor(c.popover, c.accent, if (c.isDark) 0.11f else 0.06f)
                                 else -> c.popover
                             }
+                            val cardCorner = if (isHub) 14.dp else 11.dp
 
                             Column(
                                 modifier = Modifier
                                     .offset(x = node.x.dp, y = node.y.dp)
                                     .size(width = node.w.dp, height = node.h.dp)
-                                    .shadow(if (c.isDark) 6.dp else 3.dp, RoundedCornerShape(12.dp))
-                                    .clip(RoundedCornerShape(12.dp))
+                                    .shadow(if (isHub || !c.isDark) 5.dp else 3.dp, RoundedCornerShape(cardCorner))
+                                    .clip(RoundedCornerShape(cardCorner))
                                     .background(cardBg)
-                                    .border(if (roleLabel != null) 1.2.dp else 0.8.dp, borderColor, RoundedCornerShape(12.dp))
-                                    .graphicsLayer { alpha = if (node.connected) 1f else 0.45f }
+                                    .border(
+                                        if (roleLabel != null || isHub) 1.15.dp else 0.8.dp,
+                                        borderColor,
+                                        RoundedCornerShape(cardCorner),
+                                    )
+                                    .graphicsLayer { alpha = if (node.connected) 1f else 0.42f }
                                     .clickable(enabled = node.connected) {
                                         haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                         statusNotice = null
@@ -621,6 +695,7 @@ fun TopologyOverlayScreen(
                                             draft = null
                                             selectedLinkId = null
                                             selectedExtId = null
+                                            confirmExternalRemove = false
                                         } else if (linkSourceKey == node.key) {
                                             linkSourceKey = null
                                         } else {
@@ -635,6 +710,7 @@ fun TopologyOverlayScreen(
                                                 is LinkIntentResult.SelectExternalLink -> {
                                                     draft = null
                                                     selectedLinkId = null
+                                                    confirmExternalRemove = false
                                                     selectedExtId = intent.extId
                                                     statusNotice = intent.notice
                                                 }
@@ -645,6 +721,7 @@ fun TopologyOverlayScreen(
                                                 is LinkIntentResult.OpenDraft -> {
                                                     selectedLinkId = null
                                                     selectedExtId = null
+                                                    confirmExternalRemove = false
                                                     draft = PeerDraftUi(
                                                         consumerKey = intent.consumerKey,
                                                         providerKey = intent.providerKey,
@@ -655,7 +732,7 @@ fun TopologyOverlayScreen(
                                             }
                                         }
                                     }
-                                    .padding(horizontal = 10.dp, vertical = 7.dp),
+                                    .padding(horizontal = 10.dp, vertical = 6.dp),
                                 verticalArrangement = Arrangement.Center,
                             ) {
                                 Row(
@@ -671,13 +748,18 @@ fun TopologyOverlayScreen(
                                     Icon(
                                         painter = painterResource(glyphRes),
                                         contentDescription = null,
-                                        tint = if (roleLabel != null) roleColor else c.muted,
-                                        modifier = Modifier.size(13.5.dp),
+                                        tint = when {
+                                            roleLabel != null -> roleColor
+                                            isHub -> c.accent
+                                            isInbound -> c.cyan
+                                            else -> c.muted
+                                        },
+                                        modifier = Modifier.size(if (isHub) 14.5.dp else 13.dp),
                                     )
                                     Text(
                                         text = node.label,
                                         color = c.foreground,
-                                        fontSize = 12.sp,
+                                        fontSize = if (isHub) 12.5.sp else 12.sp,
                                         fontWeight = FontWeight.SemiBold,
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis,
@@ -699,7 +781,13 @@ fun TopologyOverlayScreen(
                                             modifier = Modifier
                                                 .size(5.5.dp)
                                                 .clip(CircleShape)
-                                                .background(if (node.connected) c.done else c.dim),
+                                                .background(
+                                                    when {
+                                                        !node.connected -> c.dim
+                                                        isInbound -> c.cyan
+                                                        else -> c.done
+                                                    },
+                                                ),
                                         )
                                     }
                                 }
@@ -715,19 +803,14 @@ fun TopologyOverlayScreen(
                             }
                         }
 
-                        // Layer C: Focal Outgoing Permanent Edge Alias Pills
+                        // Layer C: Focal Outgoing Permanent Cross Edge Alias Pills (pixel-perfect centered!)
                         if (focalKey != null) {
                             graph.realCrossEdges.forEachIndexed { idx, e ->
                                 if (e.from.key == focalKey && e.connected && e.alias.isNotBlank()) {
-                                    val arc = TopologyGraphLayout.computeCrossArc(e.from, e.to, graph.canvasWidth, idx)
+                                    val arc = crossArcs[idx]
                                     Box(
                                         modifier = Modifier
-                                            .offset {
-                                                IntOffset(
-                                                    ((arc.midX - 30f) * dpScale).roundToInt(),
-                                                    ((arc.midY - 9f) * dpScale).roundToInt(),
-                                                )
-                                            }
+                                            .centerAt(arc.midX * dpScale, arc.midY * dpScale)
                                             .clip(CircleShape)
                                             .background(c.popover)
                                             .border(0.7.dp, c.accent.copy(alpha = 0.55f), CircleShape)
@@ -746,11 +829,9 @@ fun TopologyOverlayScreen(
                             }
                         }
 
-                        // Layer D: Interactive Midpoint Pills on Local & External Reverse Peer Arcs
+                        // Layer D: Pixel-Centered Interactive Midpoint Pills with Enlarged Mobile Touch Zones
                         graph.liveLinks.forEachIndexed { idx, link ->
-                            val from = graph.byKey[link.consumer.machine] ?: return@forEachIndexed
-                            val to = graph.byKey[link.provider.machine] ?: return@forEachIndexed
-                            val arc = TopologyGraphLayout.computePeerArc(from, to, graph.canvasWidth, idx)
+                            val arc = peerArcs[idx] ?: return@forEachIndexed
                             val rem = link.remainingSec(nowMs)
                             val isSel = selectedLinkId == link.linkId
                             val tone = when {
@@ -771,21 +852,17 @@ fun TopologyOverlayScreen(
                                     draft = null
                                     linkSourceKey = null
                                     selectedExtId = null
+                                    confirmExternalRemove = false
                                     selectedLinkId = if (selectedLinkId == link.linkId) null else link.linkId
                                 },
                             )
                         }
 
                         graph.externalPeers.forEachIndexed { idx, ext ->
-                            val arc = TopologyGraphLayout.computePeerArc(
-                                ext.from,
-                                ext.to,
-                                graph.canvasWidth,
-                                graph.liveLinks.size + idx,
-                            )
+                            val arc = externalArcs[idx]
                             val rem = ext.remainingSec(nowMs)
                             val isSel = selectedExtId == ext.extId
-                            val tone = if (isSel) c.accent else c.cyan
+                            val tone = if (isSel) c.accent else (if (ext.isPeerTagged) c.cyan else c.dim)
                             TopoArcPill(
                                 midX = arc.midX,
                                 midY = arc.midY,
@@ -819,10 +896,10 @@ fun TopologyOverlayScreen(
                             horizontalArrangement = Arrangement.spacedBy(10.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            LegendDot("原生边", c.muted, dashed = false)
+                            LegendDot("固有链路", c.muted, dashed = false)
                             LegendDot("反向 HC", c.done, dashed = true)
                             if (graph.externalPeers.isNotEmpty()) {
-                                LegendDot("他端同步", c.cyan, dashed = true)
+                                LegendDot("他端同步 / 入站", c.cyan, dashed = true)
                             }
                         }
                     }
@@ -835,7 +912,10 @@ fun TopologyOverlayScreen(
                             .clip(CircleShape)
                             .background(c.popover.copy(alpha = 0.92f))
                             .border(0.7.dp, c.border, CircleShape)
-                            .clickable { fitCamera() },
+                            .clickable {
+                                userInteractedCamera = false
+                                fitCamera()
+                            },
                         contentAlignment = Alignment.Center,
                     ) {
                         Icon(
@@ -857,6 +937,7 @@ fun TopologyOverlayScreen(
                 draft?.let { d ->
                     val consumerLabel = graph.byKey[d.consumerKey]?.label ?: d.consumerKey
                     val providerLabel = graph.byKey[d.providerKey]?.label ?: d.providerKey
+                    val trustNote = TopologyGraphLayout.describePeerTrustNote(graph, d.consumerKey, d.providerKey)
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -952,7 +1033,7 @@ fun TopologyOverlayScreen(
                             horizontalArrangement = Arrangement.spacedBy(10.dp),
                         ) {
                             Text(
-                                text = "中枢直连中转 · 不走手机流量 · 断开自动清理",
+                                text = trustNote,
                                 color = c.dim,
                                 fontSize = 11.sp,
                                 modifier = Modifier.weight(1f),
@@ -1065,6 +1146,17 @@ fun TopologyOverlayScreen(
     }
 }
 
+/** Places a measured composable centered mathematically at `(centerXPx, centerYPx)` inside its parent Box. */
+private fun Modifier.centerAt(centerXPx: Float, centerYPx: Float): Modifier = layout { measurable, constraints ->
+    val placeable = measurable.measure(constraints.copy(minWidth = 0, minHeight = 0))
+    layout(placeable.width, placeable.height) {
+        placeable.placeRelative(
+            x = (centerXPx - placeable.width / 2f).roundToInt(),
+            y = (centerYPx - placeable.height / 2f).roundToInt(),
+        )
+    }
+}
+
 @Composable
 private fun TopoArcPill(
     midX: Float,
@@ -1079,49 +1171,54 @@ private fun TopoArcPill(
 ) {
     val c = LocalAnywhereColors.current
     val text = if (remSec != null) "hc: $alias · ${formatCountdown(remSec)}" else "hc: $alias"
-    val estHalfW = ((text.length * 6.2f + 22f).coerceIn(58f, 136f)) / 2f
-    Row(
+    // Outer transparent 40dp-tall touch pad centered pixel-accurately on (midX, midY) for effortless 1-hand mobile taps!
+    Box(
         modifier = Modifier
-            .offset {
-                IntOffset(
-                    ((midX - estHalfW) * dpScale).roundToInt(),
-                    ((midY - 11f) * dpScale).roundToInt(),
+            .centerAt(midX * dpScale, midY * dpScale)
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null,
+                onClick = onClick,
+            )
+            .padding(horizontal = 6.dp, vertical = 9.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Row(
+            modifier = Modifier
+                .height(22.dp)
+                .widthIn(max = 152.dp)
+                .shadow(3.dp, CircleShape)
+                .clip(CircleShape)
+                .background(c.popover)
+                .border(if (selected) 1.2.dp else 0.8.dp, tone.copy(alpha = if (selected) 0.88f else 0.48f), CircleShape)
+                .padding(horizontal = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            if (hollowDot) {
+                Box(
+                    modifier = Modifier
+                        .size(5.5.dp)
+                        .border(1.3.dp, tone, CircleShape),
+                )
+            } else {
+                Box(
+                    modifier = Modifier
+                        .size(5.5.dp)
+                        .clip(CircleShape)
+                        .background(tone),
                 )
             }
-            .height(22.dp)
-            .widthIn(max = 148.dp)
-            .shadow(3.dp, CircleShape)
-            .clip(CircleShape)
-            .background(c.popover)
-            .border(if (selected) 1.2.dp else 0.8.dp, tone.copy(alpha = if (selected) 0.85f else 0.45f), CircleShape)
-            .clickable(onClick = onClick)
-            .padding(horizontal = 8.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(4.dp),
-    ) {
-        if (hollowDot) {
-            Box(
-                modifier = Modifier
-                    .size(5.5.dp)
-                    .border(1.3.dp, tone, CircleShape),
-            )
-        } else {
-            Box(
-                modifier = Modifier
-                    .size(5.5.dp)
-                    .clip(CircleShape)
-                    .background(tone),
+            Text(
+                text = text,
+                color = c.foreground,
+                fontSize = 10.sp,
+                fontFamily = FontFamily.Monospace,
+                fontWeight = FontWeight.Medium,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
             )
         }
-        Text(
-            text = text,
-            color = c.foreground,
-            fontSize = 10.sp,
-            fontFamily = FontFamily.Monospace,
-            fontWeight = FontWeight.Medium,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-        )
     }
 }
 
@@ -1138,6 +1235,14 @@ private fun LocalPeerInspectorSheet(
     val c = LocalAnywhereColors.current
     val remSec = link.remainingSec(nowMs)
     val tone = if (remSec != null && remSec <= 120L) c.working else c.done
+    val viaJump = link.consumer.jumpName ?: link.provider.jumpName
+    val pathTitle = if (!viaJump.isNullOrBlank()) {
+        "$consumerLabel ┄┄▶ $viaJump ┄┄▶ $providerLabel"
+    } else {
+        "$consumerLabel ──▶ $providerLabel"
+    }
+    val trustTag = if (!viaJump.isNullOrBlank()) "经 $viaJump 中转 · 下线自动移除" else "中枢直连中转 · 下线自动移除"
+
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -1149,9 +1254,9 @@ private fun LocalPeerInspectorSheet(
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Box(modifier = Modifier.size(7.dp).clip(CircleShape).background(tone))
             Text(
-                text = "$consumerLabel ──▶ $providerLabel",
+                text = pathTitle,
                 color = c.foreground,
-                fontSize = 14.sp,
+                fontSize = 13.5.sp,
                 fontWeight = FontWeight.SemiBold,
                 modifier = Modifier.weight(1f),
                 maxLines = 1,
@@ -1170,16 +1275,21 @@ private fun LocalPeerInspectorSheet(
             )
             Icon(Icons.Rounded.Close, contentDescription = "关闭", tint = c.dim, modifier = Modifier.size(20.dp).clickable(onClick = onClose))
         }
-        Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
-            Text("活跃 ${link.activeSessions}", color = c.muted, fontSize = 11.5.sp, fontFamily = FontFamily.Monospace)
-            Text("流量 ${formatBytes(link.bytesRelayed)}", color = c.muted, fontSize = 11.5.sp, fontFamily = FontFamily.Monospace)
+        Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
+            Text("活跃 ${link.activeSessions}", color = c.muted, fontSize = 11.sp, fontFamily = FontFamily.Monospace)
+            Text("流量 ${formatBytes(link.bytesRelayed)}", color = c.muted, fontSize = 11.sp, fontFamily = FontFamily.Monospace)
             if (link.remotePort > 0) {
-                Text("127.0.0.1:${link.remotePort}", color = c.dim, fontSize = 11.sp, fontFamily = FontFamily.Monospace)
+                Text("127.0.0.1:${link.remotePort}", color = c.dim, fontSize = 10.5.sp, fontFamily = FontFamily.Monospace)
             }
-            if (remSec != null) {
-                Spacer(Modifier.weight(1f))
-                Text("剩余 ${formatCountdown(remSec)}", color = tone, fontSize = 11.5.sp, fontFamily = FontFamily.Monospace)
-            }
+            Spacer(Modifier.weight(1f))
+            Text(
+                text = if (remSec != null) "剩余 ${formatCountdown(remSec)}" else trustTag,
+                color = if (remSec != null) tone else c.dim,
+                fontSize = 10.5.sp,
+                fontFamily = if (remSec != null) FontFamily.Monospace else FontFamily.Default,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
         }
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
             Row(
@@ -1229,6 +1339,24 @@ private fun ExternalPeerInspectorSheet(
 ) {
     val c = LocalAnywhereColors.current
     val remSec = ext.remainingSec(nowMs)
+    val tone = if (ext.isPeerTagged) c.cyan else c.dim
+    val pathTitle = if (!ext.viaAnchorLabel.isNullOrBlank()) {
+        "$consumerLabel ──▶ ${ext.viaAnchorLabel} ┄┄▶ $providerLabel"
+    } else {
+        "$consumerLabel ──▶ $providerLabel"
+    }
+    val hubText = when {
+        !ext.viaAnchorLabel.isNullOrBlank() -> "经 ${ext.viaAnchorLabel} 反向接入 · 只读同步"
+        !ext.hubLabel.isNullOrBlank() -> "由 ${ext.hubLabel} 中枢建立 · 只读同步"
+        ext.isPeerTagged -> "由他端建立 · 只读同步"
+        else -> "外部临时 HC 设备 · 只读同步"
+    }
+    val removeLabel = when {
+        confirmRemove -> "再次点击确认移除"
+        ext.consumerMachine == "local" -> "移除本机条目"
+        else -> "移除远端条目"
+    }
+
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -1238,11 +1366,11 @@ private fun ExternalPeerInspectorSheet(
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            Box(modifier = Modifier.size(7.dp).border(1.5.dp, c.cyan, CircleShape))
+            Box(modifier = Modifier.size(7.dp).border(1.5.dp, tone, CircleShape))
             Text(
-                text = "$consumerLabel ──▶ $providerLabel",
+                text = pathTitle,
                 color = c.foreground,
-                fontSize = 14.sp,
+                fontSize = 13.5.sp,
                 fontWeight = FontWeight.SemiBold,
                 modifier = Modifier.weight(1f),
                 maxLines = 1,
@@ -1250,25 +1378,27 @@ private fun ExternalPeerInspectorSheet(
             )
             Text(
                 text = "hc: ${ext.alias}",
-                color = c.cyan,
+                color = tone,
                 fontSize = 11.sp,
                 fontFamily = FontFamily.Monospace,
                 modifier = Modifier
                     .clip(CircleShape)
-                    .background(c.cyan.copy(alpha = 0.14f))
+                    .background(tone.copy(alpha = 0.14f))
                     .padding(horizontal = 8.dp, vertical = 2.dp),
             )
             Icon(Icons.Rounded.Close, contentDescription = "关闭", tint = c.dim, modifier = Modifier.size(20.dp).clickable(onClick = onClose))
         }
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Text(
-                text = ext.hubLabel?.let { "由 $it 中枢建立 · 只读同步" } ?: "由他端建立 · 只读同步",
+                text = hubText,
                 color = c.dim,
                 fontSize = 11.5.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f),
             )
             if (remSec != null) {
-                Text("剩余 ${formatCountdown(remSec)}", color = c.cyan, fontSize = 11.sp, fontFamily = FontFamily.Monospace)
+                Text("剩余 ${formatCountdown(remSec)}", color = tone, fontSize = 11.sp, fontFamily = FontFamily.Monospace)
             }
         }
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
@@ -1299,7 +1429,7 @@ private fun ExternalPeerInspectorSheet(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text(
-                    text = if (confirmRemove) "再次点击确认移除" else "移除远端条目",
+                    text = removeLabel,
                     color = if (confirmRemove) c.blocked else c.muted,
                     fontSize = 12.sp,
                     fontWeight = FontWeight.Medium,

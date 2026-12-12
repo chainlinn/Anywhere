@@ -5,9 +5,16 @@ import dev.anywhere.app.data.HostRuntimeSnapshot
 import dev.anywhere.app.data.topology.NativePeerLink
 import dev.anywhere.app.data.topology.PeerSignatureParser
 import dev.anywhere.app.data.topology.PeerSignatureSource
+import dev.anywhere.app.data.topology.PeerTunnelSignature
 import dev.anywhere.app.data.topology.RemoteNeighborSnapshot
 import dev.anywhere.core.protocol.MachineInfo
+import kotlin.math.PI
 import kotlin.math.abs
+import kotlin.math.cos
+import kotlin.math.hypot
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.sin
 
 enum class TopoNodeGlyph {
     HUB,
@@ -16,17 +23,27 @@ enum class TopoNodeGlyph {
     REVERSE_RELAY,
 }
 
+data class TopoOrbitRing(
+    val cx: Float,
+    val cy: Float,
+    val rx: Float,
+    val ry: Float,
+    val primary: Boolean,
+)
+
 data class TopoNode(
     val key: String, // "local" for entry IP hub, else federated machine name
     val label: String,
     val subtitle: String,
     val glyph: TopoNodeGlyph,
     val connected: Boolean,
-    val rowTier: Int, // 0 = entry hub, 1 = direct 1-hop, 2 = bridged / transit-anchored
+    val rowTier: Int, // 0 = entry hub (center), 1 = direct ring, 2 = bridged / transit-anchored outer fan
     val parentKey: String?,
     val jumpName: String? = null,
     val coreId: String? = null,
     val isInboundReverse: Boolean = false,
+    val reverseAnchorKey: String? = null,
+    val peerSig: PeerTunnelSignature? = null,
     val x: Float = 0f,
     val y: Float = 0f,
     val w: Float = NODE_W,
@@ -56,7 +73,6 @@ data class TopoStructuralEdge(
     val to: TopoNode,
     val alias: String,
     val connected: Boolean,
-    val isInboundReverse: Boolean = false,
 )
 
 data class TopoRealCrossEdge(
@@ -70,8 +86,10 @@ data class TopoExternalPeer(
     val extId: String,
     val from: TopoNode,
     val to: TopoNode,
-    val consumerMachine: String,
+    val consumerMachine: String, // "local" for inbound reverse entries on entry hub, else remote machine name
     val providerMachine: String,
+    val viaAnchorKey: String? = null,
+    val viaAnchorLabel: String? = null,
     val alias: String,
     val peerId: String?,
     val source: PeerSignatureSource,
@@ -80,6 +98,8 @@ data class TopoExternalPeer(
     val expiresAtMs: Long?,
     val connected: Boolean,
 ) {
+    val isPeerTagged: Boolean get() = !peerId.isNullOrBlank()
+
     fun remainingSec(nowMs: Long = System.currentTimeMillis()): Long? {
         val exp = expiresAtMs ?: return null
         if (exp <= 0L) return null
@@ -90,6 +110,7 @@ data class TopoExternalPeer(
 data class TopoGraphModel(
     val nodes: List<TopoNode>,
     val byKey: Map<String, TopoNode>,
+    val orbitRings: List<TopoOrbitRing>,
     val structuralEdges: List<TopoStructuralEdge>,
     val realCrossEdges: List<TopoRealCrossEdge>,
     val liveLinks: List<NativePeerLink>,
@@ -98,6 +119,7 @@ data class TopoGraphModel(
     val edgeAliases: Map<String, String>,
     val canvasWidth: Float,
     val canvasHeight: Float,
+    val nextExpiryMs: Long? = null,
 )
 
 sealed interface LinkIntentResult {
@@ -112,23 +134,56 @@ sealed interface LinkIntentResult {
     ) : LinkIntentResult
 }
 
-const val NODE_W = 152f
-const val NODE_H = 58f
+const val HUB_W = 158f
+const val HUB_H = 56f
+const val NODE_W = 148f
+const val NODE_H = 48f
 
 /**
- * Pure-Kotlin vertical tiered mobile topology layout & routing engine (100% JVM unit-testable):
- * - Row 0: Entry IP Hub
- * - Row 1: Direct 1-hop nodes
- * - Row 2: Bridged 2-hop & transit-anchored inbound reverse nodes
- * - Side-arching obstacle-aware Bezier arcs for cross & reverse edges so curves never cross node cards
+ * Pure-Kotlin Center-Outward Star-of-Stars mobile topology layout & obstacle-aware routing engine:
+ * - Ring 0 (Center): Entry IP Hub anchored at origin `(0, 0)`
+ * - Ring 1 (Primary Orbit): Direct 1-hop machines & unanchored inbound reverse nodes, weighted by child count
+ *   with the busiest jump host oriented down the primary portrait axis (`+π/2`)
+ * - Ring 2 (Star-of-Stars Outer Fan): Bridged 2-hop & transit-anchored inbound reverse children fanned
+ *   radially outward from their jump hub
+ * - 6-pass pairwise rectangle repulsion so node cards NEVER overlap regardless of node count
+ * - Rim-trimmed obstacle-aware cubic Bezier routing scoring curve samples + midpoint pill bounds
  */
 object TopologyGraphLayout {
 
-    private const val HORIZ_GAP = 22f
-    private const val TIER_GAP = 92f
-    private const val SIDE_GUTTER = 74f
-    private const val TOP_PAD = 36f
-    private const val BOTTOM_PAD = 56f
+    private const val CANVAS_PAD_X = 96f
+    private const val CANVAS_PAD_Y = 88f
+    private const val REPULSION_PASSES = 6
+    private const val REPULSION_GAP_X = 22f
+    private const val REPULSION_GAP_Y = 18f
+
+    private data class MutablePlacedNode(
+        val template: TopoNode,
+        var cx: Float,
+        var cy: Float,
+    ) {
+        val key: String get() = template.key
+        val w: Float get() = template.w
+        val h: Float get() = template.h
+        fun toImmutable(shiftX: Float, shiftY: Float): TopoNode {
+            val fcx = cx + shiftX
+            val fcy = cy + shiftY
+            return template.copy(x = fcx - w / 2f, y = fcy - h / 2f)
+        }
+    }
+
+    private data class DirectPlacementMeta(
+        val node: MutablePlacedNode,
+        val theta: Double,
+        val span: Double,
+    )
+
+    private data class ClassifiedMachine(
+        val machine: MachineInfo,
+        val parsed: dev.anywhere.app.data.topology.ParsedRelayRoute,
+        val isInboundReverse: Boolean,
+        val parentName: String?, // non-null for ring-2 bridged or transit-anchored inbound machines
+    )
 
     fun build(
         host: HostRuntimeSnapshot,
@@ -140,12 +195,11 @@ object TopologyGraphLayout {
         val hubOnline = host.phase == HostConnectionPhase.CONNECTED
         val entryCoreId = host.coreId.takeIf { it.isNotBlank() }
 
-        // Keep permanent machines + live inbound reverse machines (skip offline temporary ghosts)
+        // Keep permanent machines + live non-expired inbound reverse machines (skip stale/offline temporary ghosts)
         val visibleMachines = host.machines.filter { m ->
             if (m.name.isBlank()) return@filter false
-            val parsed = PeerSignatureParser.parseRelayRouteInfo(m)
-            if (parsed.peerSig != null) {
-                !parsed.peerSig.isExpired(nowMs) && (m.isConnected || m.state == "connecting")
+            if (PeerSignatureParser.isInboundReverseMachine(m)) {
+                PeerSignatureParser.isLiveInboundReverseMachine(m, nowMs)
             } else if (m.temporary) {
                 m.isConnected || m.state == "connecting"
             } else {
@@ -153,36 +207,41 @@ object TopologyGraphLayout {
             }
         }
 
+        val parsedByName = LinkedHashMap<String, dev.anywhere.app.data.topology.ParsedRelayRoute>()
+        val isInboundByName = HashMap<String, Boolean>()
         val byCoreId = HashMap<String, String>()
         if (entryCoreId != null) byCoreId[entryCoreId] = "local"
-        val nonLocalCoreIdToName = HashMap<String, String>()
+        // Exclude inbound reverse nodes while building transit-anchor lookup (matches Anytime topology.js:389-391)
+        val nonInboundCoreIdToName = HashMap<String, String>()
         val nameByTargetOrHost = HashMap<String, String>()
-        val parsedByName = LinkedHashMap<String, dev.anywhere.app.data.topology.ParsedRelayRoute>()
+
         for (m in visibleMachines) {
             val parsed = PeerSignatureParser.parseRelayRouteInfo(m)
+            val isInbound = PeerSignatureParser.isInboundReverseMachine(m)
             parsedByName[m.name] = parsed
-            if (!m.id.isNullOrBlank()) {
+            isInboundByName[m.name] = isInbound
+            if (!m.id.isNullOrBlank() && !isInbound) {
                 byCoreId.putIfAbsent(m.id!!, m.name)
-                nonLocalCoreIdToName.putIfAbsent(m.id!!, m.name)
+                nonInboundCoreIdToName.putIfAbsent(m.id!!, m.name)
             }
-            if (!parsed.isRelayed) {
+            if (!parsed.isRelayed && !isInbound) {
                 if (m.target.isNotBlank()) nameByTargetOrHost[m.target.trim()] = m.name
                 if (m.host.isNotBlank()) nameByTargetOrHost[m.host.trim()] = m.name
             }
         }
         val machineNameSet = visibleMachines.map { it.name }.toSet()
 
-        val tier1 = ArrayList<TopoNode>()
-        val tier2 = ArrayList<TopoNode>()
+        val direct = ArrayList<ClassifiedMachine>()
+        val bridged = ArrayList<ClassifiedMachine>()
         for (m in visibleMachines) {
             val parsed = parsedByName.getValue(m.name)
-            val isInboundRev = parsed.peerSig != null || (m.temporary && m.via)
-            val resolvedParent: String? = when {
-                isInboundRev -> PeerSignatureParser.resolveInboundReverseAnchor(
+            val isInbound = isInboundByName.getValue(m.name)
+            val parentName: String? = when {
+                isInbound -> PeerSignatureParser.resolveInboundReverseAnchor(
                     peerSig = parsed.peerSig,
                     entryCoreId = entryCoreId,
                     machineCoreId = m.id,
-                    byCoreId = nonLocalCoreIdToName,
+                    byCoreId = nonInboundCoreIdToName,
                 )
                 parsed.jumpHint != null -> when {
                     parsed.jumpHint in machineNameSet -> parsed.jumpHint
@@ -191,93 +250,265 @@ object TopologyGraphLayout {
                 }
                 else -> null
             }
-            val online = hubOnline && m.isConnected
-            val subtitle = when {
-                isInboundRev && resolvedParent != null -> "经 $resolvedParent"
-                isInboundRev -> m.host.ifBlank { "反向挂载" }
-                resolvedParent != null -> parsed.destination.ifBlank { "经 $resolvedParent" }
-                else -> cleanEndpoint(parsed.destination).ifBlank { m.host.ifBlank { "直连 SSH" } }
-            }
-            val glyph = when {
-                isInboundRev -> TopoNodeGlyph.REVERSE_RELAY
-                resolvedParent != null || m.via -> TopoNodeGlyph.RELAY
-                else -> TopoNodeGlyph.VPS
-            }
-            val node = TopoNode(
-                key = m.name,
-                label = m.name,
-                subtitle = subtitle,
-                glyph = glyph,
-                connected = online,
-                rowTier = if (resolvedParent != null) 2 else 1,
-                parentKey = resolvedParent ?: "local",
-                jumpName = resolvedParent,
-                coreId = m.id,
-                isInboundReverse = isInboundRev,
+            val item = ClassifiedMachine(
+                machine = m,
+                parsed = parsed,
+                isInboundReverse = isInbound,
+                parentName = parentName,
             )
-            if (resolvedParent != null) tier2.add(node) else tier1.add(node)
+            if (parentName != null) bridged.add(item) else direct.add(item)
         }
 
-        tier1.sortWith(compareBy<TopoNode> { if (it.connected) 0 else 1 }.thenBy { it.label.lowercase() })
-        val tier1Rank = tier1.mapIndexed { idx, n -> n.key to idx }.toMap()
-        tier2.sortWith(
-            compareBy<TopoNode> { tier1Rank[it.parentKey] ?: 99 }
-                .thenBy { if (it.connected) 0 else 1 }
-                .thenBy { it.label.lowercase() },
+        val bridgedByParent = LinkedHashMap<String, MutableList<ClassifiedMachine>>()
+        for (b in bridged) {
+            val pKey = b.parentName ?: continue
+            bridgedByParent.getOrPut(pKey) { ArrayList() }.add(b)
+        }
+        for (kids in bridgedByParent.values) {
+            kids.sortWith(compareBy<ClassifiedMachine> { if (it.machine.isConnected) 0 else 1 }.thenBy { it.machine.name.lowercase() })
+        }
+
+        // Busiest jump host first so it aligns cleanly along the primary portrait downward axis (+π/2)
+        direct.sortWith(
+            compareByDescending<ClassifiedMachine> { bridgedByParent[it.machine.name]?.size ?: 0 }
+                .thenBy { if (it.machine.isConnected) 0 else 1 }
+                .thenBy { it.machine.name.lowercase() },
         )
 
-        // Compute responsive vertical tiered coordinates centered cleanly on canvas
-        val maxColsPerRow = maxOf(1, tier1.size.coerceAtMost(3), tier2.size.coerceAtMost(3))
-        val innerW = maxColsPerRow * NODE_W + (maxColsPerRow - 1) * HORIZ_GAP
-        val canvasW = maxOf(380f, innerW + SIDE_GUTTER * 2f)
+        val placed = ArrayList<MutablePlacedNode>(1 + visibleMachines.size)
+        val rawRings = ArrayList<TopoOrbitRing>()
 
-        val positioned = ArrayList<TopoNode>(1 + tier1.size + tier2.size)
-        var curY = TOP_PAD
-
-        // Row 0: Entry Hub
-        val hubNode = TopoNode(
+        val hubTemplate = TopoNode(
             key = "local",
             label = hubLabel,
-            subtitle = host.config.endpointLabel.ifBlank { "直连中枢" },
+            subtitle = host.config.endpointLabel.ifBlank { "入口中枢" },
             glyph = TopoNodeGlyph.HUB,
             connected = hubOnline,
             rowTier = 0,
             parentKey = null,
             coreId = entryCoreId,
-            x = (canvasW - NODE_W) / 2f,
-            y = curY,
+            w = HUB_W,
+            h = HUB_H,
         )
-        positioned.add(hubNode)
+        placed.add(MutablePlacedNode(hubTemplate, 0f, 0f))
 
-        fun layoutTier(items: List<TopoNode>, maxPerSubRow: Int = 3) {
-            if (items.isEmpty()) return
-            curY += NODE_H + TIER_GAP
-            val chunks = items.chunked(maxPerSubRow)
-            chunks.forEachIndexed { rowIdx, chunk ->
-                if (rowIdx > 0) curY += NODE_H + 28f
-                val rowW = chunk.size * NODE_W + (chunk.size - 1) * HORIZ_GAP
-                val startX = (canvasW - rowW) / 2f
-                chunk.forEachIndexed { colIdx, item ->
-                    positioned.add(
-                        item.copy(
-                            x = startX + colIdx * (NODE_W + HORIZ_GAP),
-                            y = curY,
-                        ),
-                    )
+        val hasBridged = bridged.isNotEmpty()
+        val directCount = direct.size
+        // Portrait-tuned primary elliptical orbit around Entry Hub
+        val r1x = when {
+            directCount <= 1 -> 0f
+            hasBridged -> 188f
+            else -> 196f
+        }
+        val r1y = when {
+            directCount <= 1 -> 158f
+            hasBridged -> 162f
+            else -> 174f
+        }
+        if (directCount >= 2) {
+            rawRings.add(TopoOrbitRing(cx = 0f, cy = 0f, rx = r1x, ry = r1y, primary = true))
+        }
+
+        val directWeights = direct.map { item ->
+            val kids = bridgedByParent[item.machine.name]?.size ?: 0
+            if (kids > 0) max(1.85, kids * 0.92) else 1.0
+        }
+        val totalWeight = max(1.0, directWeights.sum())
+        val baseAngle = PI / 2.0 // Straight downward on portrait phone screens!
+        val firstSpan = (PI * 2.0) * ((directWeights.firstOrNull() ?: 1.0) / totalWeight)
+        var angleCursor = if (directCount <= 1) baseAngle else (baseAngle - firstSpan / 2.0)
+        val directMetaByKey = LinkedHashMap<String, DirectPlacementMeta>()
+
+        direct.forEachIndexed { idx, item ->
+            val m = item.machine
+            val span = if (directCount <= 1) PI * 2.0 else (PI * 2.0) * (directWeights[idx] / totalWeight)
+            val theta = if (directCount <= 1) baseAngle else (angleCursor + span / 2.0)
+            angleCursor += span
+
+            val cx = if (directCount <= 1) 0f else (cos(theta) * r1x).toFloat()
+            val cy = if (directCount <= 1) r1y else (sin(theta) * r1y).toFloat()
+            val online = hubOnline && m.isConnected
+            val subtitle = when {
+                item.isInboundReverse -> m.host.takeIf { it.isNotBlank() && it != m.name } ?: "反向挂载"
+                else -> cleanEndpoint(item.parsed.destination).ifBlank { m.host.ifBlank { "直连 SSH" } }
+            }
+            val node = TopoNode(
+                key = m.name,
+                label = m.name,
+                subtitle = subtitle,
+                glyph = if (item.isInboundReverse) TopoNodeGlyph.REVERSE_RELAY else TopoNodeGlyph.VPS,
+                connected = online,
+                rowTier = 1,
+                parentKey = if (item.isInboundReverse) null else "local",
+                coreId = m.id,
+                isInboundReverse = item.isInboundReverse,
+                reverseAnchorKey = if (item.isInboundReverse) "local" else null,
+                peerSig = item.parsed.peerSig,
+                w = NODE_W,
+                h = NODE_H,
+            )
+            val mp = MutablePlacedNode(node, cx, cy)
+            placed.add(mp)
+            directMetaByKey[m.name] = DirectPlacementMeta(mp, theta, span)
+        }
+
+        // Fan bridged & transit-anchored children outward from each direct jump hub (Star-of-Stars!)
+        val orphanBridged = ArrayList<ClassifiedMachine>()
+        for ((parentName, kids) in bridgedByParent) {
+            val pMeta = directMetaByKey[parentName]
+            if (pMeta == null) {
+                orphanBridged.addAll(kids)
+                continue
+            }
+            val pNode = pMeta.node
+            val count = kids.size
+            val childRx = if (count >= 5) 216f else 192f
+            val childRy = if (count >= 5) 186f else 166f
+            val maxFan = if (directCount <= 1) {
+                min(PI * 1.05, max(0.55, (count - 1) * 0.48))
+            } else {
+                min(PI * 0.86, max(0.45, min(pMeta.span * 0.88, (count - 1) * 0.44)))
+            }
+            if (count >= 2) {
+                rawRings.add(TopoOrbitRing(cx = pNode.cx, cy = pNode.cy, rx = childRx, ry = childRy, primary = false))
+            }
+            kids.forEachIndexed { idx, item ->
+                val m = item.machine
+                val offset = if (count <= 1) 0.0 else (-maxFan / 2.0 + (maxFan * idx) / max(1, count - 1))
+                val theta = pMeta.theta + offset
+                val cx = pNode.cx + (cos(theta) * childRx).toFloat()
+                val cy = pNode.cy + (sin(theta) * childRy).toFloat()
+                val online = hubOnline && m.isConnected
+                val subtitle = when {
+                    item.isInboundReverse -> m.host.takeIf { it.isNotBlank() && it != m.name } ?: "经 $parentName 反向"
+                    else -> cleanEndpoint(item.parsed.destination).ifBlank { m.host.ifBlank { "经 $parentName" } }
+                }
+                val node = TopoNode(
+                    key = m.name,
+                    label = m.name,
+                    subtitle = subtitle,
+                    glyph = if (item.isInboundReverse) TopoNodeGlyph.REVERSE_RELAY else TopoNodeGlyph.RELAY,
+                    connected = online,
+                    rowTier = 2,
+                    parentKey = if (item.isInboundReverse) null else parentName,
+                    jumpName = parentName,
+                    coreId = m.id,
+                    isInboundReverse = item.isInboundReverse,
+                    reverseAnchorKey = if (item.isInboundReverse) parentName else null,
+                    peerSig = item.parsed.peerSig,
+                    w = NODE_W,
+                    h = NODE_H,
+                )
+                placed.add(MutablePlacedNode(node, cx, cy))
+            }
+        }
+
+        orphanBridged.forEachIndexed { idx, item ->
+            val m = item.machine
+            val theta = -PI / 2.0 + (idx - (orphanBridged.size - 1) / 2.0) * 0.46
+            val cx = (cos(theta) * 210.0).toFloat()
+            val cy = (sin(theta) * 175.0).toFloat()
+            val online = hubOnline && m.isConnected
+            val subtitle = when {
+                item.isInboundReverse -> m.host.takeIf { it.isNotBlank() && it != m.name } ?: "反向挂载"
+                else -> cleanEndpoint(item.parsed.destination).ifBlank { m.host.ifBlank { "经 ${item.parentName.orEmpty()}" } }
+            }
+            val node = TopoNode(
+                key = m.name,
+                label = m.name,
+                subtitle = subtitle,
+                glyph = if (item.isInboundReverse) TopoNodeGlyph.REVERSE_RELAY else TopoNodeGlyph.RELAY,
+                connected = online,
+                rowTier = 2,
+                parentKey = if (item.isInboundReverse) null else "local",
+                jumpName = item.parentName,
+                coreId = m.id,
+                isInboundReverse = item.isInboundReverse,
+                reverseAnchorKey = if (item.isInboundReverse) "local" else null,
+                peerSig = item.parsed.peerSig,
+                w = NODE_W,
+                h = NODE_H,
+            )
+            placed.add(MutablePlacedNode(node, cx, cy))
+        }
+
+        // 6-pass pairwise rectangle repulsion so node cards NEVER overlap regardless of node count
+        repeat(REPULSION_PASSES) {
+            for (i in placed.indices) {
+                for (j in i + 1 until placed.size) {
+                    val a = placed[i]
+                    val b = placed[j]
+                    val dx = b.cx - a.cx
+                    val dy = b.cy - a.cy
+                    val reqX = (a.w + b.w) / 2f + REPULSION_GAP_X
+                    val reqY = (a.h + b.h) / 2f + REPULSION_GAP_Y
+                    val ox = reqX - abs(dx)
+                    val oy = reqY - abs(dy)
+                    if (ox > 0f && oy > 0f) {
+                        val aFixed = a.key == "local"
+                        val bFixed = b.key == "local"
+                        if (ox < oy) {
+                            val push = ox * 0.55f * if (dx >= 0f) 1f else -1f
+                            when {
+                                !aFixed && !bFixed -> {
+                                    a.cx -= push
+                                    b.cx += push
+                                }
+                                aFixed -> b.cx += push * 2f
+                                bFixed -> a.cx -= push * 2f
+                            }
+                        } else {
+                            val push = oy * 0.55f * if (dy >= 0f) 1f else -1f
+                            when {
+                                !aFixed && !bFixed -> {
+                                    a.cy -= push
+                                    b.cy += push
+                                }
+                                aFixed -> b.cy += push * 2f
+                                bFixed -> a.cy -= push * 2f
+                            }
+                        }
+                    }
                 }
             }
         }
 
-        layoutTier(tier1, maxPerSubRow = if (tier1.size <= 2) 2 else 3)
-        layoutTier(tier2, maxPerSubRow = if (tier2.size <= 2) 2 else 3)
-        val canvasH = maxOf(420f, curY + NODE_H + BOTTOM_PAD)
+        // Compute world bounding box and shift cleanly into positive canvas space with breathing padding
+        var minX = Float.POSITIVE_INFINITY
+        var maxX = Float.NEGATIVE_INFINITY
+        var minY = Float.POSITIVE_INFINITY
+        var maxY = Float.NEGATIVE_INFINITY
+        for (p in placed) {
+            minX = min(minX, p.cx - p.w / 2f)
+            maxX = max(maxX, p.cx + p.w / 2f)
+            minY = min(minY, p.cy - p.h / 2f)
+            maxY = max(maxY, p.cy + p.h / 2f)
+        }
+        val spanW = if (minX.isFinite()) (maxX - minX) else HUB_W
+        val spanH = if (minY.isFinite()) (maxY - minY) else HUB_H
+        val canvasW = max(380f, spanW + CANVAS_PAD_X * 2f)
+        val canvasH = max(440f, spanH + CANVAS_PAD_Y * 2f)
+        val shiftX = (canvasW - spanW) / 2f - if (minX.isFinite()) minX else 0f
+        val shiftY = (canvasH - spanH) / 2f - if (minY.isFinite()) minY else 0f
 
+        val positioned = placed.map { it.toImmutable(shiftX, shiftY) }
+        val orbitRings = rawRings.map { it.copy(cx = it.cx + shiftX, cy = it.cy + shiftY) }
         val byKey = positioned.associateBy { it.key }
+        val hubNode = byKey.getValue("local")
+
+        // Complete byCoreId with inbound reverse machines too (strictly after transit-anchor resolution)
+        for (m in visibleMachines) {
+            if (!m.id.isNullOrBlank()) {
+                byCoreId.putIfAbsent(m.id!!, m.name)
+            }
+        }
+
         val structuralEdges = ArrayList<TopoStructuralEdge>()
         val structuralPairSet = HashSet<String>()
         val liveDirectedEdges = HashSet<String>()
         val edgeAliases = HashMap<String, String>()
 
+        // 1. Structural permanent edges ONLY (`parentKey != null`, never inbound reverse peers)
         for (n in positioned) {
             val pk = n.parentKey ?: continue
             val parent = byKey[pk] ?: continue
@@ -295,7 +526,6 @@ object TopologyGraphLayout {
                     to = n,
                     alias = alias,
                     connected = edgeConnected,
-                    isInboundReverse = n.isInboundReverse,
                 ),
             )
             val pair = "${parent.key}->${n.key}"
@@ -308,7 +538,7 @@ object TopologyGraphLayout {
             edgeAliases.putIfAbsent("local->${n.key}", n.key)
         }
 
-        // Real 1st-hop cross/reverse permanent edges & synced external reverse tunnels
+        // 2. Local hub-owned active reverse HC peer links
         val activeLocalLinks = liveLinks.filter { link ->
             link.isLive &&
                 (link.expiresAtMs == null || link.expiresAtMs <= 0L || link.expiresAtMs > nowMs) &&
@@ -323,6 +553,43 @@ object TopologyGraphLayout {
         val seenCross = HashSet<String>()
         val seenExternal = HashSet<String>()
 
+        // 3. Inbound reverse HC machines mounted ON the entry hub (`local`), attached to their real transit hop!
+        for (n in positioned) {
+            if (!n.isInboundReverse) continue
+            val anchorKey = n.reverseAnchorKey ?: "local"
+            val anchorNode = byKey[anchorKey] ?: hubNode
+            val pair = "local->${n.key}"
+            if (n.connected) {
+                liveDirectedEdges.add(pair)
+                if (anchorKey != "local") liveDirectedEdges.add("$anchorKey->${n.key}")
+            }
+            edgeAliases[pair] = n.key
+            if (!seenExternal.add(pair)) continue
+            val sig = n.peerSig
+            val hubCid = sig?.peerHubCoreId
+            val hubDisplay = hubCid?.let { byCoreId[it] }?.let { byKey[it]?.label } ?: hubCid?.take(12)
+            val viaAnchorKey = anchorKey.takeIf { it != "local" }
+            externalPeers.add(
+                TopoExternalPeer(
+                    extId = "ext:local:${sig?.peerId ?: n.key}",
+                    from = anchorNode,
+                    to = n,
+                    consumerMachine = "local",
+                    providerMachine = n.key,
+                    viaAnchorKey = viaAnchorKey,
+                    viaAnchorLabel = viaAnchorKey?.let { byKey[it]?.label ?: it },
+                    alias = n.key,
+                    peerId = sig?.peerId,
+                    source = sig?.source ?: PeerSignatureSource.GENERIC,
+                    hubCoreId = hubCid,
+                    hubLabel = hubDisplay,
+                    expiresAtMs = sig?.expiresAtMs,
+                    connected = n.connected,
+                ),
+            )
+        }
+
+        // 4. Probed remote 1st-hop neighbors: real direct cross edges (`!nb.via`) + synced external reverse peers
         for (n in positioned) {
             if (n.key == "local") continue
             val nbs = neighborsByMachine[n.key]?.neighbors.orEmpty()
@@ -337,7 +604,7 @@ object TopologyGraphLayout {
                 val toNode = byKey[targetKey] ?: continue
                 val pair = "${n.key}->$targetKey"
 
-                if (nb.isReversePeer) {
+                if (nb.temporary || nb.isReversePeer || nb.peerSig != null) {
                     if (!nb.isLive) continue
                     if (nb.peerSig?.isExpired(nowMs) == true) continue
                     liveDirectedEdges.add(pair)
@@ -345,8 +612,7 @@ object TopologyGraphLayout {
                     if (pair in localPairSet || (nb.peerSig != null && nb.peerSig.peerId in localPeerIds)) continue
                     if (!seenExternal.add(pair)) continue
                     val hubCid = nb.peerSig?.peerHubCoreId
-                    val hubNode = hubCid?.let { byCoreId[it] }?.let { byKey[it] }
-                    val hubDisplay = hubNode?.label ?: hubCid?.take(12)
+                    val hubDisplay = hubCid?.let { byCoreId[it] }?.let { byKey[it]?.label } ?: hubCid?.take(12)
                     externalPeers.add(
                         TopoExternalPeer(
                             extId = "ext:${n.key}:${nb.peerSig?.peerId ?: nb.remoteName}",
@@ -366,10 +632,15 @@ object TopologyGraphLayout {
                     continue
                 }
 
-                // Permanent 1st-hop cross/reverse edge
+                // P0 invariant (Anytime 0aa8f22): solid cross edges represent ONLY real 1st-hop direct links (`!nb.via`),
+                // NEVER 2-hop `anytime-via` bridged entries on remote machines!
+                if (nb.via) continue
+
                 val edgeLive = n.connected && nb.isLive
-                if (edgeLive) liveDirectedEdges.add(pair)
-                if (nb.remoteName.isNotBlank()) edgeAliases[pair] = nb.remoteName
+                if (edgeLive) {
+                    liveDirectedEdges.add(pair)
+                    if (nb.remoteName.isNotBlank()) edgeAliases[pair] = nb.remoteName
+                }
                 if (pair in structuralPairSet || !seenCross.add(pair)) continue
                 realCrossEdges.add(
                     TopoRealCrossEdge(
@@ -382,9 +653,15 @@ object TopologyGraphLayout {
             }
         }
 
+        val nextExpiryMs = sequence {
+            activeLocalLinks.forEach { it.expiresAtMs?.takeIf { e -> e > nowMs }?.let { e -> yield(e) } }
+            externalPeers.forEach { it.expiresAtMs?.takeIf { e -> e > nowMs }?.let { e -> yield(e) } }
+        }.minOrNull()
+
         return TopoGraphModel(
             nodes = positioned,
             byKey = byKey,
+            orbitRings = orbitRings,
             structuralEdges = structuralEdges,
             realCrossEdges = realCrossEdges,
             liveLinks = activeLocalLinks,
@@ -393,6 +670,7 @@ object TopologyGraphLayout {
             edgeAliases = edgeAliases,
             canvasWidth = canvasW,
             canvasHeight = canvasH,
+            nextExpiryMs = nextExpiryMs,
         )
     }
 
@@ -417,9 +695,10 @@ object TopologyGraphLayout {
             }
             graph.externalPeers.find { it.consumerMachine == c && it.providerMachine == p }?.let { ext ->
                 val byHub = ext.hubLabel?.let { " $it " } ?: "其他端"
+                val cDisp = graph.byKey[c]?.label ?: c
                 return LinkIntentResult.SelectExternalLink(
                     extId = ext.extId,
-                    notice = "该反向链路已由${byHub}建立（$c 上 hc: ${ext.alias}）",
+                    notice = "该反向链路已由${byHub}建立（$cDisp 上 hc: ${ext.alias}）",
                 )
             }
             return null
@@ -461,86 +740,160 @@ object TopologyGraphLayout {
         )
     }
 
-    /** Vertical smooth S-curve for structural tree edges (`parent` above `child`). */
-    fun computeStructuralArc(from: TopoNode, to: TopoNode): CubicArc {
-        val sx = from.cx
-        val sy = from.bottom
-        val ex = to.cx
-        val ey = to.y
-        val dy = (ey - sy).coerceAtLeast(24f)
-        val c1x = sx
-        val c1y = sy + dy * 0.48f
-        val c2x = ex
-        val c2y = ey - dy * 0.48f
-        val (mx, my) = cubicMidpoint(sx, sy, c1x, c1y, c2x, c2y, ex, ey)
-        return CubicArc(sx, sy, c1x, c1y, c2x, c2y, ex, ey, mx, my)
+    /** Dynamic trust/transit disclosure for Draft & Inspector sheets (matches Anytime `describePeerTopology`). */
+    fun describePeerTrustNote(graph: TopoGraphModel, consumerKey: String, providerKey: String): String {
+        val cJump = graph.byKey[consumerKey]?.jumpName
+        val pJump = graph.byKey[providerKey]?.jumpName
+        val viaJump = cJump ?: pJump
+        return if (!viaJump.isNullOrBlank()) {
+            "经 $viaJump 中转 · 不走手机流量 · 断开自动清理"
+        } else {
+            "入口中枢直连中转 · 不走手机流量 · 断开自动清理"
+        }
     }
 
-    /** Obstacle-aware arc for real permanent cross/reverse edges. */
-    fun computeCrossArc(from: TopoNode, to: TopoNode, canvasWidth: Float, slotIndex: Int = 0): CubicArc {
-        if (from.rowTier == to.rowTier) {
-            // Same horizontal tier: arch cleanly underneath
-            val goRight = from.cx < to.cx
-            val sx = from.cx + if (goRight) 10f else -10f
-            val sy = from.bottom
-            val ex = to.cx + if (goRight) -10f else 10f
-            val ey = to.bottom
-            val drop = 34f + slotIndex * 18f
-            val c1x = sx + (ex - sx) * 0.28f
-            val c2x = sx + (ex - sx) * 0.72f
-            val c1y = maxOf(sy, ey) + drop
-            val c2y = c1y
-            val (mx, my) = cubicMidpoint(sx, sy, c1x, c1y, c2x, c2y, ex, ey)
-            return CubicArc(sx, sy, c1x, c1y, c2x, c2y, ex, ey, mx, my)
-        }
-        // Cross-tier permanent reverse/shortcut edge: route gracefully around left/right outer lane
-        val useLeft = from.cx <= canvasWidth / 2f
-        val sx = if (useLeft) from.x else from.right
-        val sy = from.cy - 6f
-        val ex = if (useLeft) to.x else to.right
-        val ey = to.cy + 6f
-        val span = abs(from.rowTier - to.rowTier)
-        val laneOffset = (36f + span * 20f + slotIndex * 16f) * if (useLeft) -1f else 1f
-        val edgeX = if (useLeft) minOf(sx, ex) + laneOffset else maxOf(sx, ex) + laneOffset
-        val c1x = edgeX
-        val c1y = sy
-        val c2x = edgeX
-        val c2y = ey
-        val (mx, my) = cubicMidpoint(sx, sy, c1x, c1y, c2x, c2y, ex, ey)
-        return CubicArc(sx, sy, c1x, c1y, c2x, c2y, ex, ey, mx, my)
+    // ---- True Rim-Trimmed & Obstacle-Aware Radial Bezier Routing ----
+
+    fun trimToNodeRim(node: TopoNode, towardX: Float, towardY: Float, pad: Float = 4f): Pair<Float, Float> {
+        val dx = towardX - node.cx
+        val dy = towardY - node.cy
+        val len = hypot(dx.toDouble(), dy.toDouble()).toFloat()
+        if (len < 1f) return node.cx to node.cy
+        val ux = dx / len
+        val uy = dy / len
+        val hw = node.w / 2f + pad
+        val hh = node.h / 2f + pad
+        val tx = if (abs(ux) > 0.0001f) hw / abs(ux) else 1e9f
+        val ty = if (abs(uy) > 0.0001f) hh / abs(uy) else 1e9f
+        val t = min(tx, ty)
+        return (node.cx + ux * t) to (node.cy + uy * t)
     }
 
     /**
-     * Obstacle-aware dashed reverse/cross peer arc:
-     * alternates outer right/left lanes by `slotIndex` so multiple live arcs & pills never collide!
+     * Smooth 360-degree radial arc trimmed cleanly to card rims:
+     * - `lift == 0f`: straight radial spoke
+     * - `lift != 0f`: quadratic Bezier lifted along signed perpendicular normal (`A->B` & `B->A` bow to opposite sides)
      */
-    fun computePeerArc(from: TopoNode, to: TopoNode, canvasWidth: Float, slotIndex: Int = 0): CubicArc {
-        if (from.rowTier == to.rowTier) {
-            val archUp = slotIndex % 2 == 0
-            val sx = from.cx
-            val sy = if (archUp) from.y else from.bottom
-            val ex = to.cx
-            val ey = if (archUp) to.y else to.bottom
-            val lift = (42f + (slotIndex / 2) * 26f) * if (archUp) -1f else 1f
-            val c1x = sx + (ex - sx) * 0.25f
-            val c2x = sx + (ex - sx) * 0.75f
-            val cy = (if (archUp) minOf(sy, ey) else maxOf(sy, ey)) + lift
-            val (mx, my) = cubicMidpoint(sx, sy, c1x, cy, c2x, cy, ex, ey)
-            return CubicArc(sx, sy, c1x, cy, c2x, cy, ex, ey, mx, my)
+    fun computeRadialArc(from: TopoNode, to: TopoNode, lift: Float = 0f, endPad: Float = 6f): CubicArc {
+        val dx = to.cx - from.cx
+        val dy = to.cy - from.cy
+        val len = max(1f, hypot(dx.toDouble(), dy.toDouble()).toFloat())
+        val mx = (from.cx + to.cx) / 2f
+        val my = (from.cy + to.cy) / 2f
+        val nx = -dy / len
+        val ny = dx / len
+        val qx = mx + nx * lift
+        val qy = my + ny * lift
+
+        val (sx, sy) = trimToNodeRim(from, qx, qy, pad = 3f)
+        val (ex, ey) = trimToNodeRim(to, qx, qy, pad = endPad)
+
+        if (abs(lift) < 0.5f) {
+            val c1x = sx + (ex - sx) * 0.35f
+            val c1y = sy + (ey - sy) * 0.35f
+            val c2x = sx + (ex - sx) * 0.65f
+            val c2y = sy + (ey - sy) * 0.65f
+            return CubicArc(sx, sy, c1x, c1y, c2x, c2y, ex, ey, (sx + ex) / 2f, (sy + ey) / 2f)
         }
-        val useRight = slotIndex % 2 == 0
-        val sx = if (useRight) from.right else from.x
-        val sy = from.cy
-        val ex = if (useRight) to.right else to.x
-        val ey = to.cy
-        val depth = 52f + (slotIndex / 2) * 32f
-        val laneX = if (useRight) {
-            (maxOf(sx, ex) + depth).coerceAtMost(canvasWidth - 18f)
+
+        // Exact degree elevation of quadratic Bezier (start, Q, end) -> cubic Bezier
+        val c1x = sx + (2f / 3f) * (qx - sx)
+        val c1y = sy + (2f / 3f) * (qy - sy)
+        val c2x = ex + (2f / 3f) * (qx - ex)
+        val c2y = ey + (2f / 3f) * (qy - ey)
+        val midX = 0.25f * sx + 0.5f * qx + 0.25f * ex
+        val midY = 0.25f * sy + 0.5f * qy + 0.25f * ey
+        return CubicArc(sx, sy, c1x, c1y, c2x, c2y, ex, ey, midX, midY)
+    }
+
+    /** Scores curve interior points (7 samples) + midpoint pill box (4x weight) against all non-endpoint node cards. */
+    fun scoreArcObstacles(arc: CubicArc, fromKey: String, toKey: String, allNodes: List<TopoNode>): Int {
+        if (allNodes.size <= 2) return 0
+        var hits = 0
+        val pad = 14f
+        val pillHalfW = 42f
+        val pillHalfH = 13f
+        for (obs in allNodes) {
+            if (obs.key == fromKey || obs.key == toKey) continue
+            val x0 = obs.x - pad
+            val x1 = obs.right + pad
+            val y0 = obs.y - pad
+            val y1 = obs.bottom + pad
+            if (
+                arc.midX + pillHalfW >= obs.x - 4f &&
+                arc.midX - pillHalfW <= obs.right + 4f &&
+                arc.midY + pillHalfH >= obs.y - 4f &&
+                arc.midY - pillHalfH <= obs.bottom + 4f
+            ) {
+                hits += 4
+            }
+            for (s in 1..7) {
+                val t = 0.1f + s * 0.1f
+                val u = 1f - t
+                val px = u * u * u * arc.sx + 3f * u * u * t * arc.c1x + 3f * u * t * t * arc.c2x + t * t * t * arc.ex
+                val py = u * u * u * arc.sy + 3f * u * u * t * arc.c1y + 3f * u * t * t * arc.c2y + t * t * t * arc.ey
+                if (px in x0..x1 && py in y0..y1) {
+                    hits += 1
+                }
+            }
+        }
+        return hits
+    }
+
+    fun routeObstacleAwareArc(
+        from: TopoNode,
+        to: TopoNode,
+        baseLift: Float,
+        endPad: Float,
+        allNodes: List<TopoNode>,
+        allowFlip: Boolean = true,
+    ): CubicArc {
+        val candidates = if (allowFlip) {
+            floatArrayOf(baseLift, -baseLift, baseLift * 1.65f, -baseLift * 1.65f, baseLift * 2.35f, -baseLift * 2.35f)
         } else {
-            (minOf(sx, ex) - depth).coerceAtLeast(18f)
+            floatArrayOf(baseLift, baseLift * 1.65f, baseLift * 2.35f, -baseLift * 1.35f)
         }
-        val (mx, my) = cubicMidpoint(sx, sy, laneX, sy, laneX, ey, ex, ey)
-        return CubicArc(sx, sy, laneX, sy, laneX, ey, ex, ey, mx, my)
+        var bestArc: CubicArc? = null
+        var bestScore = Int.MAX_VALUE
+        for (cand in candidates) {
+            val arc = computeRadialArc(from, to, cand, endPad)
+            val score = scoreArcObstacles(arc, from.key, to.key, allNodes)
+            if (score == 0) return arc
+            if (score < bestScore) {
+                bestScore = score
+                bestArc = arc
+            }
+        }
+        return bestArc ?: computeRadialArc(from, to, baseLift, endPad)
+    }
+
+    /** Clean radial spoke for structural tree edges (Hub -> Direct -> Bridged). */
+    fun computeStructuralArc(from: TopoNode, to: TopoNode): CubicArc =
+        computeRadialArc(from, to, lift = 0f, endPad = 6f)
+
+    /** Obstacle-aware permanent cross/reverse arc. */
+    fun computeCrossArc(
+        from: TopoNode,
+        to: TopoNode,
+        allNodes: List<TopoNode>,
+        hasReverseSibling: Boolean = false,
+        slotIndex: Int = 0,
+    ): CubicArc {
+        val dist = hypot((to.cx - from.cx).toDouble(), (to.cy - from.cy).toDouble()).toFloat()
+        val baseLift = (if (hasReverseSibling) 36f else 30f) + min(28f, dist * 0.08f) + slotIndex * 16f
+        return routeObstacleAwareArc(from, to, baseLift, endPad = 6f, allNodes = allNodes, allowFlip = !hasReverseSibling)
+    }
+
+    /** Obstacle-aware dashed reverse/cross HC peer arc with pill collision avoidance. */
+    fun computePeerArc(
+        from: TopoNode,
+        to: TopoNode,
+        allNodes: List<TopoNode>,
+        slotIndex: Int = 0,
+    ): CubicArc {
+        val dist = hypot((to.cx - from.cx).toDouble(), (to.cy - from.cy).toDouble()).toFloat()
+        val baseLift = max(46f, min(76f, dist * 0.20f)) + slotIndex * 22f
+        return routeObstacleAwareArc(from, to, baseLift, endPad = 7f, allNodes = allNodes, allowFlip = true)
     }
 
     fun cubicMidpoint(
@@ -555,7 +908,7 @@ object TopologyGraphLayout {
     }
 
     private fun cleanEndpoint(raw: String): String =
-        raw.trim().removePrefix("ssh://").substringBefore('/').take(28)
+        raw.trim().removePrefix("ssh://").removePrefix("root@").substringAfter('@').substringBefore('/').take(28)
 
     private fun sanitizeDefaultAlias(raw: String): String {
         val clean = raw.lowercase()

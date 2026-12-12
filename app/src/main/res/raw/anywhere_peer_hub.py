@@ -6,7 +6,7 @@ Streamed directly over stdin (`python3 -B -u - <cmd> ...`) via `hc machine.exec`
 - Single-instance detached daemon via `os.fork() + os.setsid()` on 0600 `~/.cache/anywhere-peers/hub.sock`
 - Automatically exits and removes socket/lock files after 60s idle with zero active links
 - Omits `--temp` on `hc machine add` so native `hc` & Herdr GUI sync spaces cleanly;
-  lifecycle and ownership rely strictly on `ANYWHERE_PEER_ID=<linkId>` + stdin-EOF/TTL watchdog.
+  lifecycle and ownership rely strictly on `ANYWHERE_PEER_ID=<linkId>` + stdin-EOF/TTL/10s COMMIT patrol.
 """
 import base64
 import fcntl
@@ -37,7 +37,8 @@ IDLE_EXIT_SEC = 60.0
 HANDSHAKE_TIMEOUT_SEC = 8.0
 SSH_ALLOC_TIMEOUT_SEC = 18.0
 ARM_ACK_TIMEOUT_SEC = 6.0
-CLEANUP_WAIT_SEC = 8.5
+VERIFY_TIMEOUT_SEC = 9.0
+CLEANUP_WAIT_SEC = 9.0
 MAX_AUTH_FAILURES = 10
 MAX_CONCURRENT_SESSIONS = 24
 HC_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$")
@@ -94,6 +95,10 @@ ttl_sec = int(sys.argv[1]) if len(sys.argv) > 1 else 0
 deadline = (time.monotonic() + ttl_sec) if ttl_sec > 0 else None
 armed_alias = None
 armed_owner = None
+patrol_enabled = False
+next_patrol = None
+PATROL_INTERVAL_SEC = 10.0
+cleaned_once = False
 
 def find_hc():
     p = shutil.which("hc")
@@ -110,14 +115,48 @@ def is_owned(entry, owner_tag):
     tgt = str(entry.get("target") or "")
     return bool(owner_tag) and (owner_tag in tgt)
 
+def check_alias_removed():
+    if not armed_alias or not armed_owner:
+        return False
+    hc = find_hc()
+    if not hc:
+        return False
+    try:
+        ls = subprocess.run(
+            [hc, "machine", "ls", "--json"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=6,
+        )
+        if ls.returncode != 0:
+            return False
+        items = json.loads(ls.stdout or "{}").get("machines") or []
+        ent = next((m for m in items if isinstance(m, dict) and m.get("name") == armed_alias), None)
+        if ent is None:
+            return True
+        return not is_owned(ent, armed_owner)
+    except Exception:
+        return False
+
 def cleanup_alias():
+    global cleaned_once
+    if cleaned_once:
+        return None
+    cleaned_once = True
     if not armed_alias or not armed_owner:
         return None
     hc = find_hc()
     if not hc:
         return False
     try:
-        ls = subprocess.run([hc, "machine", "ls", "--json"], capture_output=True, text=True, timeout=8)
+        ls = subprocess.run(
+            [hc, "machine", "ls", "--json"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=8,
+        )
         if ls.returncode != 0:
             return False
         items = json.loads(ls.stdout or "{}").get("machines") or []
@@ -126,7 +165,13 @@ def cleanup_alias():
             return True
         if not is_owned(ent, armed_owner):
             return True
-        rm = subprocess.run([hc, "machine", "rm", armed_alias, "--json"], capture_output=True, text=True, timeout=8)
+        rm = subprocess.run(
+            [hc, "machine", "rm", armed_alias, "--json"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=8,
+        )
         return rm.returncode == 0
     except Exception:
         return False
@@ -144,12 +189,26 @@ stdin_fd = sys.stdin.fileno()
 buf = b""
 try:
     while True:
+        now = time.monotonic()
         wait_to = 0.5
         if deadline is not None:
-            rem = deadline - time.monotonic()
+            rem = deadline - now
             if rem <= 0:
                 break
             wait_to = min(wait_to, rem)
+        if patrol_enabled and next_patrol is not None:
+            if now >= next_patrol:
+                next_patrol = now + PATROL_INTERVAL_SEC
+                if check_alias_removed():
+                    armed_alias = None
+                    armed_owner = None
+                    patrol_enabled = False
+                    cleaned_once = True
+                    sys.stdout.write("ANYWHERE_WATCHDOG_PEER_GONE=1\n")
+                    sys.stdout.flush()
+                    break
+            else:
+                wait_to = min(wait_to, next_patrol - now)
         ready, _, _ = select.select([stdin_fd], [], [], max(0.05, wait_to))
         if stdin_fd in ready:
             chunk = os.read(stdin_fd, 4096)
@@ -164,11 +223,19 @@ try:
                     if parts and parts[0]:
                         armed_alias = parts[0]
                         armed_owner = parts[1].strip() if len(parts) > 1 else None
+                        patrol_enabled = False
+                        next_patrol = None
                         sys.stdout.write(f"ANYWHERE_ARMED={armed_alias}\n")
                         sys.stdout.flush()
+                elif txt == "COMMIT":
+                    if armed_alias and armed_owner:
+                        patrol_enabled = True
+                        next_patrol = time.monotonic() + PATROL_INTERVAL_SEC
                 elif txt == "DISARM":
                     armed_alias = None
                     armed_owner = None
+                    patrol_enabled = False
+                    next_patrol = None
                 elif txt == "STOP":
                     raise SystemExit(0)
 except SystemExit:
@@ -181,22 +248,39 @@ finally:
 """
 
 NESTED_SUPERVISOR_PY = r"""
-import base64, os, re, select, shlex, signal, subprocess, sys, time
+import os, re, select, signal, subprocess, sys, time
 dest_host, dest_port, mid_port, ttl_sec, w_b64 = sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4]), sys.argv[5]
 remote_cmd = (
     'PATH="$PATH:/opt/homebrew/bin:/usr/local/bin:$HOME/.local/bin" '
     f'python3 -B -u -c "import base64;exec(base64.b64decode(\'{w_b64}\'))" {ttl_sec}'
 )
 argv = [
-    "ssh", "-T", "-o", "BatchMode=yes", "-o", "ExitOnForwardFailure=yes",
-    "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3",
-    "-o", "StrictHostKeyChecking=accept-new", "-o", "ForwardAgent=no",
+    "ssh", "-T", "-e", "none",
+    "-o", "BatchMode=yes",
+    "-o", "ConnectTimeout=10",
+    "-o", "ExitOnForwardFailure=yes",
+    "-o", "ServerAliveInterval=15",
+    "-o", "ServerAliveCountMax=3",
+    "-o", "StrictHostKeyChecking=accept-new",
+    "-o", "ForwardAgent=no",
+    "-o", "ForwardX11=no",
+    "-o", "ControlMaster=no",
+    "-o", "ControlPath=none",
+    "-o", "ClearAllForwardings=no",
+    "-o", "UpdateHostKeys=no",
     "-R", f"127.0.0.1:0:127.0.0.1:{mid_port}",
 ]
 if dest_port and dest_port != "22":
     argv += ["-p", dest_port]
-argv += [dest_host, remote_cmd]
-p = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0)
+argv += ["--", dest_host, remote_cmd]
+p = subprocess.Popen(
+    argv,
+    stdin=subprocess.PIPE,
+    stdout=subprocess.PIPE,
+    stderr=subprocess.PIPE,
+    bufsize=0,
+    start_new_session=True,
+)
 
 def on_sig(_s, _f):
     raise SystemExit(0)
@@ -210,7 +294,7 @@ err_buf = b""
 reported = False
 try:
     while p.poll() is None:
-        r, _, _ = select.select([in_fd, out_fd, err_fd], [], [], 0.4)
+        r, _, _ = select.select([in_fd, out_fd, err_fd], [], [], 0.35)
         if err_fd in r:
             d = os.read(err_fd, 4096)
             if d:
@@ -241,21 +325,26 @@ finally:
             p.stdin.close()
     except OSError:
         pass
-    # Wait generously for inner consumer watchdog cleanup ack before terminating
-    deadline = time.monotonic() + 8.5
+    deadline = time.monotonic() + 9.0
     while p.poll() is None and time.monotonic() < deadline:
-        r, _, _ = select.select([out_fd], [], [], 0.25)
+        r, _, _ = select.select([out_fd], [], [], 0.2)
         if out_fd in r:
             d = os.read(out_fd, 4096)
             if not d:
                 break
             os.write(sys.stdout.fileno(), d)
     if p.poll() is None:
-        p.terminate()
+        try:
+            os.killpg(p.pid, signal.SIGTERM)
+        except OSError:
+            p.terminate()
         try:
             p.wait(timeout=1.5)
         except subprocess.TimeoutExpired:
-            p.kill()
+            try:
+                os.killpg(p.pid, signal.SIGKILL)
+            except OSError:
+                p.kill()
 """
 
 
@@ -282,6 +371,50 @@ def read_local_core_id():
         return str((hc_json(["server", "status", "--json"], timeout=5.0).get("core") or {}).get("id") or "")
     except Exception:
         return ""
+
+
+def build_agent_probe_sh():
+    return (
+        'if [ -z "${SSH_AUTH_SOCK:-}" ] || ! ssh-add -l >/dev/null 2>&1; then '
+        'for _s in /var/run/com.apple.launchd.*/Listeners /private/tmp/com.apple.launchd.*/Listeners '
+        '"${XDG_RUNTIME_DIR:-/nonexistent}/ssh-agent.socket" "${XDG_RUNTIME_DIR:-/nonexistent}/keyring/ssh" '
+        '/tmp/ssh-*/agent.*; do '
+        'if [ -S "$_s" ] && SSH_AUTH_SOCK="$_s" ssh-add -l >/dev/null 2>&1; then '
+        'export SSH_AUTH_SOCK="$_s"; break; fi; done; fi'
+    )
+
+
+def ssh_base_args(*, no_cmd=False, port=None, exit_on_forward_failure=False, extra_opts=None):
+    args = [
+        "ssh", "-T", "-e", "none",
+        "-o", "BatchMode=yes",
+        "-o", "ConnectTimeout=10",
+        "-o", "ServerAliveInterval=15",
+        "-o", "ServerAliveCountMax=3",
+        "-o", "StrictHostKeyChecking=accept-new",
+        "-o", "ForwardAgent=no",
+        "-o", "ForwardX11=no",
+        "-o", "ControlMaster=no",
+        "-o", "ControlPath=none",
+        "-o", "ClearAllForwardings=no",
+        "-o", "UpdateHostKeys=no",
+    ]
+    if exit_on_forward_failure:
+        args += ["-o", "ExitOnForwardFailure=yes"]
+    if no_cmd:
+        args.append("-N")
+    if port and str(port) != "22":
+        args += ["-p", str(port)]
+    if extra_opts:
+        args += list(extra_opts)
+    return args
+
+
+def normalize_alias(raw):
+    s = re.sub(r"[^a-z0-9_.-]+", "-", str(raw or "").lower())
+    s = re.sub(r"^[^a-z0-9]+", "", s)
+    s = re.sub(r"-+", "-", s).strip("-_.")[:32]
+    return s if HC_NAME_RE.match(s) else ""
 
 
 def parse_ssh_target(raw):
@@ -319,18 +452,21 @@ def parse_via_jump(target):
 
 def resolve_node_route(name, machines):
     if not name or name == "local":
-        return {"kind": "local", "name": "local", "coreId": read_local_core_id() or None}
+        return {"kind": "local", "name": "local", "state": "connected", "coreId": read_local_core_id() or None}
     by_name = {m.get("name"): m for m in machines if isinstance(m, dict) and m.get("name")}
     m = by_name.get(name)
     if not m:
         raise ValueError(f"未找到节点 {name}")
+    state = m.get("state") or "unknown"
     target = (m.get("target") or "").strip()
     if not m.get("via"):
         host, port = parse_ssh_target(target)
         return {
             "kind": "direct",
             "name": name,
+            "state": state,
             "coreId": m.get("id"),
+            "session": m.get("session") or None,
             "host": host,
             "port": port,
             "target": target,
@@ -350,7 +486,9 @@ def resolve_node_route(name, machines):
     return {
         "kind": "nested",
         "name": name,
+        "state": state,
         "coreId": m.get("id"),
+        "session": m.get("session") or None,
         "jumpName": jump_m.get("name") if jump_m else jump_hint,
         "jumpCoreId": jump_m.get("id") if jump_m else None,
         "jumpHost": j_host,
@@ -360,14 +498,26 @@ def resolve_node_route(name, machines):
     }
 
 
-def wait_for_pattern(proc, streams, pattern, timeout_sec):
+def wait_for_pattern(proc, streams, pattern, timeout_sec, cancel_check=None):
     deadline = time.monotonic() + timeout_sec
     bufs = {s.fileno(): "" for s in streams if s is not None}
     fds = list(bufs.keys())
     while time.monotonic() < deadline:
+        if cancel_check is not None and cancel_check():
+            raise RuntimeError("链路操作已取消")
         if proc.poll() is not None:
+            for fd in fds:
+                try:
+                    rem = os.read(fd, 8192)
+                    if rem:
+                        bufs[fd] += rem.decode("utf-8", errors="replace")
+                except OSError:
+                    pass
+                m = pattern.search(bufs[fd])
+                if m:
+                    return m, "\n".join(bufs.values())
             break
-        r, _, _ = select.select(fds, [], [], min(0.25, max(0.05, deadline - time.monotonic())))
+        r, _, _ = select.select(fds, [], [], min(0.2, max(0.05, deadline - time.monotonic())))
         for fd in r:
             chunk = os.read(fd, 4096)
             if not chunk:
@@ -376,20 +526,36 @@ def wait_for_pattern(proc, streams, pattern, timeout_sec):
             m = pattern.search(bufs[fd])
             if m:
                 return m, "\n".join(bufs.values())
-    raise TimeoutError(" | ".join(v.strip()[-180:] for v in bufs.values() if v.strip()) or "timeout")
+    diag = " | ".join(v.strip()[-180:] for v in bufs.values() if v.strip())
+    raise TimeoutError(diag or "timeout")
 
 
-def terminate_proc(proc, grace=1.2):
+def terminate_proc_group(proc, grace=1.5):
     if not proc or proc.poll() is not None:
-        return
+        return True
     try:
-        proc.terminate()
-        proc.wait(timeout=grace)
-    except Exception:
+        os.killpg(proc.pid, signal.SIGTERM)
+    except OSError:
         try:
-            proc.kill()
+            proc.terminate()
+        except OSError:
+            pass
+    end_t = time.monotonic() + grace
+    while proc.poll() is None and time.monotonic() < end_t:
+        time.sleep(0.05)
+    if proc.poll() is None:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+        try:
+            proc.wait(timeout=1.0)
         except Exception:
             pass
+    return proc.poll() is not None
 
 
 class PeerLinkRecord:
@@ -401,7 +567,7 @@ class PeerLinkRecord:
         self.provider_route = provider_route
         self.token = secrets.token_urlsafe(32)
         self.state = "connecting"
-        self.cleanup_state = None
+        self.cleanup_state = "pending"
         self.remote_port = 0
         self.hub_port = 0
         self.created_at_wall = time.time()
@@ -410,13 +576,18 @@ class PeerLinkRecord:
         self.bytes_relayed = 0
         self.auth_failures = 0
         self.server = None
+        self.server_thread = None
+        self._server_running = False
         self.tunnel_proc = None
         self.mid_proc = None
+        self._add_proc = None
         self.watchdog_armed = False
         self.remote_needs_cleanup = False
         self.cancelled = False
         self.lock = threading.Lock()
+        self._teardown_lock = threading.Lock()
         self.session_sockets = set()
+        self.session_procs = set()
 
     def to_dto(self):
         with self.lock:
@@ -444,23 +615,12 @@ class PeerLinkRecord:
                 },
             }
 
-    def teardown(self, final_state="disconnected"):
+    def mark_cancelled(self):
         with self.lock:
-            if self.state == "disconnected" and self.cleanup_state == "removed":
-                return
             self.cancelled = True
-            self.state = "disconnecting"
-            srv = self.server
-            self.server = None
             socks = list(self.session_sockets)
-            self.session_sockets.clear()
-            t_proc = self.tunnel_proc
-            self.tunnel_proc = None
-            m_proc = self.mid_proc
-            self.mid_proc = None
-            needs_rm = self.remote_needs_cleanup
-            armed = self.watchdog_armed
-
+            procs = list(self.session_procs)
+            add_proc = self._add_proc
         for sk in socks:
             try:
                 sk.shutdown(socket.SHUT_RDWR)
@@ -470,70 +630,162 @@ class PeerLinkRecord:
                 sk.close()
             except OSError:
                 pass
-        if srv:
-            try:
-                srv.shutdown()
-                srv.server_close()
-            except Exception:
-                pass
+        if add_proc is not None:
+            terminate_proc_group(add_proc, grace=0.4)
+        for pr in procs:
+            terminate_proc_group(pr, grace=0.4)
 
-        cleaned_ok = not needs_rm
-        if t_proc and t_proc.poll() is None:
-            try:
-                if t_proc.stdin and not t_proc.stdin.closed:
-                    if armed:
-                        t_proc.stdin.write(b"STOP\n")
-                        t_proc.stdin.flush()
-                    t_proc.stdin.close()
-            except OSError:
-                pass
-            if needs_rm and t_proc.stdout:
-                try:
-                    m, _ = wait_for_pattern(
-                        t_proc, [t_proc.stdout], re.compile(r"ANYWHERE_WATCHDOG_CLEANED=([01])"), CLEANUP_WAIT_SEC
-                    )
-                    cleaned_ok = m.group(1) == "1"
-                except Exception:
-                    cleaned_ok = False
-            terminate_proc(t_proc, grace=1.0)
-        terminate_proc(m_proc, grace=1.0)
-
-        # Fallback explicit hc exec removal if watchdog ack wasn't received
-        if needs_rm and not cleaned_ok:
-            cleaned_ok = self._fallback_remote_remove()
-
-        with self.lock:
-            self.state = final_state
-            self.active_sessions = 0
-            self.cleanup_state = "removed" if cleaned_ok else "unconfirmed"
-
-    def _fallback_remote_remove(self):
+    def _inspect_alias_on_consumer(self):
         try:
-            py = (
-                "import json, os, shutil, subprocess, sys; "
-                "a, tag = sys.argv[1], sys.argv[2]; "
-                "hc = shutil.which('hc') or os.path.expanduser('~/.local/bin/hc'); "
-                "ls = subprocess.run([hc, 'machine', 'ls', '--json'], capture_output=True, text=True, timeout=8); "
-                "items = json.loads(ls.stdout or '{}').get('machines') or [] if ls.returncode == 0 else []; "
-                "ent = next((m for m in items if isinstance(m, dict) and m.get('name') == a), None); "
-                "sys.exit(0) if ent is None else None; "
-                "sys.exit(0) if tag not in str(ent.get('target') or '') else None; "
-                "rm = subprocess.run([hc, 'machine', 'rm', a, '--json'], capture_output=True, text=True, timeout=8); "
-                "sys.exit(rm.returncode)"
-            )
-            sh = (
-                'PATH="$PATH:/opt/homebrew/bin:/usr/local/bin:$HOME/.local/bin" '
-                f"python3 -c {shlex.quote(py)} {shlex.quote(self.alias)} {shlex.quote(self.owner_tag)}"
+            ls_sh = (
+                'p=$(command -v hc 2>/dev/null) || p="$HOME/.local/bin/hc"; '
+                '[ -x "$p" ] || exit 127; '
+                '"$p" machine ls --json'
             )
             res = subprocess.run(
-                [find_hc_bin(), "exec", "--on", self.consumer_route["name"], "--timeout", "12", "/bin/sh", "-c", sh],
+                [find_hc_bin(), "exec", "--on", self.consumer_route["name"], "--timeout", "10", "/bin/sh", "-c", ls_sh],
                 capture_output=True,
                 text=True,
                 timeout=14,
             )
-            return res.returncode == 0
+            if res.returncode != 0:
+                return "unreachable"
+            items = json.loads(res.stdout or "{}").get("machines") or []
+            ent = next((m for m in items if isinstance(m, dict) and m.get("name") == self.alias), None)
+            if ent is None:
+                return "absent"
+            tgt = str(ent.get("target") or "")
+            return "owned" if self.owner_tag in tgt else "foreign"
         except Exception:
-            return False
+            return "unreachable"
+
+    def teardown(self, final_state="disconnected"):
+        self.mark_cancelled()
+        with self._teardown_lock:
+            with self.lock:
+                has_res = (
+                    self.server is not None
+                    or self.tunnel_proc is not None
+                    or self.mid_proc is not None
+                    or self._add_proc is not None
+                    or self.remote_needs_cleanup
+                )
+                if self.state == final_state and self.cleanup_state == "removed" and not has_res:
+                    return
+                self.state = "disconnecting"
+                self.cleanup_state = "cleaning"
+                srv = self.server
+                srv_running = self._server_running
+                srv_thread = self.server_thread
+                self.server = None
+                self._server_running = False
+                self.server_thread = None
+                add_proc = self._add_proc
+                self._add_proc = None
+                needs_rm = self.remote_needs_cleanup
+
+            if srv:
+                if srv_running and srv_thread is not None and srv_thread.is_alive():
+                    try:
+                        srv.shutdown()
+                    except Exception:
+                        pass
+                    try:
+                        srv_thread.join(timeout=1.5)
+                    except Exception:
+                        pass
+                try:
+                    srv.server_close()
+                except Exception:
+                    pass
+
+            if add_proc is not None:
+                terminate_proc_group(add_proc, grace=0.4)
+
+            # 1. Ownership-guarded explicit removal on consumer before tearing down tunnel
+            explicit_rm_ok = False
+            disarm_watchdog = False
+            if needs_rm:
+                pre_status = self._inspect_alias_on_consumer()
+                if pre_status in ("absent", "foreign"):
+                    explicit_rm_ok = True
+                    disarm_watchdog = True
+                    with self.lock:
+                        self.remote_needs_cleanup = False
+                elif pre_status == "owned":
+                    try:
+                        rm_sh = (
+                            'p=$(command -v hc 2>/dev/null) || p="$HOME/.local/bin/hc"; '
+                            '[ -x "$p" ] || exit 127; '
+                            f'"$p" machine rm {shlex.quote(self.alias)} --json'
+                        )
+                        rm_res = subprocess.run(
+                            [find_hc_bin(), "exec", "--on", self.consumer_route["name"], "--timeout", "10", "/bin/sh", "-c", rm_sh],
+                            capture_output=True,
+                            text=True,
+                            timeout=14,
+                        )
+                        if rm_res.returncode == 0:
+                            explicit_rm_ok = True
+                            disarm_watchdog = True
+                            with self.lock:
+                                self.remote_needs_cleanup = False
+                    except Exception:
+                        pass
+
+            # 2. Signal watchdog via stdin EOF (or DISARM+EOF if already cleanly removed) and reap sidecars
+            with self.lock:
+                t_proc = self.tunnel_proc
+                self.tunnel_proc = None
+                m_proc = self.mid_proc
+                self.mid_proc = None
+                was_armed = self.watchdog_armed and not disarm_watchdog
+
+            watchdog_rm_ok = False
+            if t_proc is not None:
+                try:
+                    if t_proc.stdin and not t_proc.stdin.closed:
+                        if disarm_watchdog:
+                            t_proc.stdin.write(b"DISARM\n")
+                            t_proc.stdin.flush()
+                        elif was_armed:
+                            t_proc.stdin.write(b"STOP\n")
+                            t_proc.stdin.flush()
+                        t_proc.stdin.close()
+                except OSError:
+                    pass
+                if was_armed and t_proc.stdout is not None:
+                    try:
+                        m, _ = wait_for_pattern(
+                            t_proc, [t_proc.stdout], re.compile(r"ANYWHERE_WATCHDOG_CLEANED=([01])"), CLEANUP_WAIT_SEC
+                        )
+                        watchdog_rm_ok = m.group(1) == "1"
+                    except Exception:
+                        watchdog_rm_ok = False
+                terminate_proc_group(t_proc, grace=1.2)
+            if m_proc is not None:
+                terminate_proc_group(m_proc, grace=1.2)
+
+            # 3. Authoritative post-verification before reporting `removed`
+            rm_confirmed = True
+            if needs_rm and self.remote_needs_cleanup:
+                post_status = self._inspect_alias_on_consumer()
+                if post_status in ("absent", "foreign"):
+                    rm_confirmed = True
+                    with self.lock:
+                        self.remote_needs_cleanup = False
+                elif post_status == "owned":
+                    rm_confirmed = False
+                else:
+                    rm_confirmed = explicit_rm_ok or watchdog_rm_ok
+                    if rm_confirmed:
+                        with self.lock:
+                            self.remote_needs_cleanup = False
+
+            with self.lock:
+                self.state = final_state
+                self.active_sessions = 0
+                self.cleanup_state = "removed" if (rm_confirmed and not self.remote_needs_cleanup) else "unconfirmed"
 
 
 class PeerTcpServer(socketserver.ThreadingMixIn, socketserver.TCPServer):
@@ -597,7 +849,19 @@ class PeerBridgeHandler(socketserver.BaseRequestHandler):
                 if rec.cancelled:
                     return
             argv = self._provider_connect_argv(rec.provider_route)
-            proc = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0)
+            proc = subprocess.Popen(
+                argv,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                bufsize=0,
+                start_new_session=True,
+            )
+            with rec.lock:
+                if rec.cancelled:
+                    terminate_proc_group(proc, grace=0.3)
+                    return
+                rec.session_procs.add(proc)
             sock.settimeout(None)
             sock.sendall(b"OK\n")
             if extra and proc.stdin:
@@ -624,7 +888,10 @@ class PeerBridgeHandler(socketserver.BaseRequestHandler):
         except Exception:
             pass
         finally:
-            terminate_proc(proc, grace=0.5)
+            if proc is not None:
+                with rec.lock:
+                    rec.session_procs.discard(proc)
+                terminate_proc_group(proc, grace=0.5)
             with rec.lock:
                 rec.session_sockets.discard(sock)
                 rec.active_sessions = len(rec.session_sockets)
@@ -632,25 +899,40 @@ class PeerBridgeHandler(socketserver.BaseRequestHandler):
     @staticmethod
     def _provider_connect_argv(route):
         hc_bin = find_hc_bin()
+        sess_args = f" --session {shlex.quote(route['session'])}" if route.get("session") else ""
         if route["kind"] == "local":
-            return [hc_bin, "connect"]
-        remote_hc = 'p=$(command -v hc 2>/dev/null) || p="$HOME/.local/bin/hc"; exec "$p" connect'
+            argv = [hc_bin, "connect"]
+            if route.get("session"):
+                argv += ["--session", route["session"]]
+            return argv
+        remote_hc = (
+            'p=$(command -v hc 2>/dev/null) || p="$HOME/.local/bin/hc"; '
+            '[ -x "$p" ] || { echo "hc not found" >&2; exit 127; }; '
+            f'exec "$p" connect{sess_args}'
+        )
         if route["kind"] == "direct":
-            argv = ["ssh", "-T", "-o", "BatchMode=yes", "-o", "ForwardAgent=no", "-o", "StrictHostKeyChecking=accept-new"]
-            if route.get("port") and route["port"] != "22":
-                argv += ["-p", route["port"]]
-            return argv + [route["host"], remote_hc]
-        jump_spec = f"{route['jumpHost']}:{route['jumpPort']}" if route.get("jumpPort") and route["jumpPort"] != "22" else route["jumpHost"]
-        argv = ["ssh", "-T", "-J", jump_spec, "-o", "BatchMode=yes", "-o", "ForwardAgent=no", "-o", "StrictHostKeyChecking=accept-new"]
-        if route.get("port") and route["port"] != "22":
-            argv += ["-p", route["port"]]
-        return argv + [route["host"], remote_hc]
+            argv = ssh_base_args(port=route.get("port"))
+            return argv + ["--", route["host"], f"exec /bin/sh -c {shlex.quote(remote_hc)}"]
+        # True 2-leg nested SSH (hub A -> jump B -> dest C) using jump B's SSH agent/keys!
+        dest_port_arg = f"-p {shlex.quote(str(route['port']))} " if route.get("port") and str(route["port"]) != "22" else ""
+        inner_ssh = (
+            f"exec ssh -T -e none -o BatchMode=yes -o ConnectTimeout=10 "
+            f"-o ServerAliveInterval=15 -o ServerAliveCountMax=3 "
+            f"-o StrictHostKeyChecking=accept-new -o ForwardAgent=no -o ForwardX11=no "
+            f"-o ControlMaster=no -o ControlPath=none -o UpdateHostKeys=no {dest_port_arg}-- "
+            f"{shlex.quote(route['host'])} {shlex.quote('exec /bin/sh -c ' + shlex.quote(remote_hc))}"
+        )
+        outer_cmd = f"exec /bin/sh -c {shlex.quote(build_agent_probe_sh() + '; ' + inner_ssh)}"
+        argv = ssh_base_args(port=route.get("jumpPort"))
+        return argv + ["--", route["jumpHost"], outer_cmd]
 
 
 class PeerHubDaemon:
     def __init__(self):
         self.links = {}
         self.req_cache = {}
+        self._reserved_aliases = set()
+        self.revoke_epoch = 0
         self.lock = threading.Lock()
         self.last_active = time.monotonic()
         self.running = True
@@ -674,57 +956,149 @@ class PeerHubDaemon:
             return self.cmd_disconnect_all()
         return {"ok": False, "error": f"unknown cmd: {cmd}"}
 
+    def _pick_alias_on_consumer(self, consumer_name, provider_name, requested_alias, expected_provider_id=None):
+        ls_sh = (
+            'p=$(command -v hc 2>/dev/null) || p="$HOME/.local/bin/hc"; '
+            '[ -x "$p" ] || { echo "hc not found on consumer" >&2; exit 127; }; '
+            '"$p" machine ls --json'
+        )
+        res = subprocess.run(
+            [find_hc_bin(), "exec", "--on", consumer_name, "--timeout", "10", "/bin/sh", "-c", ls_sh],
+            capture_output=True,
+            text=True,
+            timeout=14,
+        )
+        if res.returncode != 0:
+            raise RuntimeError(f"无法查询 {consumer_name} 的 hc 设备列表: {(res.stderr or res.stdout).strip()[:160]}")
+        machines_on_c = [m for m in (json.loads(res.stdout or "{}").get("machines") or []) if isinstance(m, dict)]
+        if expected_provider_id:
+            for m in machines_on_c:
+                if m.get("id") == expected_provider_id:
+                    raise ValueError(
+                        f"{consumer_name} 已存在该设备（{m.get('name')}，状态 {m.get('state') or 'unknown'}），无需重复挂载"
+                    )
+        existing = {m.get("name") for m in machines_on_c if m.get("name")}
+        with self.lock:
+            existing |= {al for (cn, al) in self._reserved_aliases if cn == consumer_name}
+            if requested_alias:
+                if not HC_NAME_RE.match(requested_alias):
+                    raise ValueError(f"非法 HC 别名: {requested_alias}")
+                if requested_alias in existing:
+                    raise ValueError(f"{consumer_name} 上已存在同名设备「{requested_alias}」")
+                self._reserved_aliases.add((consumer_name, requested_alias))
+                return requested_alias
+            base = normalize_alias("hub" if provider_name == "local" else provider_name) or "peer"
+            if base not in existing:
+                self._reserved_aliases.add((consumer_name, base))
+                return base
+            for i in range(2, 50):
+                cand = f"{base[:28]}-{i}"
+                if cand not in existing:
+                    self._reserved_aliases.add((consumer_name, cand))
+                    return cand
+        raise RuntimeError(f"无法在 {consumer_name} 上分配可用设备别名")
+
     def cmd_connect(self, req):
         req_id = str(req.get("clientReqId") or "").strip()
-        if req_id:
-            with self.lock:
+        with self.lock:
+            open_epoch = self.revoke_epoch
+            if req_id:
                 prev_id = self.req_cache.get(req_id)
-                if prev_id and prev_id in self.links:
+                if prev_id and prev_id in self.links and self.links[prev_id].state in ("active", "connecting"):
                     return {"ok": True, "link": self.links[prev_id].to_dto()}
 
         consumer = str(req.get("consumer") or "").strip()
         provider = str(req.get("provider") or "local").strip() or "local"
-        alias = str(req.get("alias") or "").strip()
+        requested_alias = str(req.get("alias") or "").strip()
         ttl_sec = int(req.get("ttlSec") or 0)
         if ttl_sec < 0 or ttl_sec > 86400:
             return {"ok": False, "error": "TTL 超出允许范围"}
         if not consumer or consumer == "local" or consumer == provider:
             return {"ok": False, "error": "无效的消费端或提供端节点"}
-        if not alias:
-            alias = "hub" if provider == "local" else provider
-        if not HC_NAME_RE.match(alias):
-            return {"ok": False, "error": f"非法 HC 别名: {alias}"}
 
         machines = hc_json(["machine", "ls", "--json"], timeout=8.0).get("machines") or []
         c_route = resolve_node_route(consumer, machines)
         p_route = resolve_node_route(provider, machines)
+        if c_route.get("state") != "connected":
+            return {"ok": False, "error": f"消费节点 {consumer} 当前未在线"}
+        if p_route["kind"] != "local" and p_route.get("state") != "connected":
+            return {"ok": False, "error": f"提供节点 {provider} 当前未在线"}
 
         with self.lock:
             for existing in self.links.values():
                 if existing.state in ("active", "connecting") and existing.consumer_route["name"] == consumer and existing.provider_route["name"] == provider:
                     return {"ok": True, "link": existing.to_dto()}
 
+        expected_provider_id = p_route.get("coreId")
+        reserved_key = None
+        try:
+            alias = self._pick_alias_on_consumer(consumer, provider, requested_alias, expected_provider_id)
+            reserved_key = (consumer, alias)
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)[:240]}
+
         link_id = f"aw-{secrets.token_hex(6)}"
         rec = PeerLinkRecord(link_id, alias, c_route, p_route, ttl_sec)
         with self.lock:
+            if self.revoke_epoch != open_epoch or not self.running:
+                self._reserved_aliases.discard(reserved_key)
+                return {"ok": False, "error": "挂载已被用户中止"}
             self.links[link_id] = rec
             if req_id:
                 self.req_cache[req_id] = link_id
+
+        def is_aborted():
+            with self.lock:
+                return self.revoke_epoch != open_epoch or rec.cancelled or not self.running
+
         try:
             srv = PeerTcpServer(rec)
-            threading.Thread(target=srv.serve_forever, daemon=True).start()
-            rec.remote_port = self._start_reverse_tunnel(rec, ttl_sec)
-            self._register_on_consumer(rec)
+            started_evt = threading.Event()
+
+            def run_srv():
+                with rec.lock:
+                    if rec.cancelled or rec.server is not srv:
+                        started_evt.set()
+                        return
+                    rec._server_running = True
+                started_evt.set()
+                try:
+                    srv.serve_forever(poll_interval=0.2)
+                except OSError:
+                    pass
+                finally:
+                    with rec.lock:
+                        rec._server_running = False
+
+            t_srv = threading.Thread(target=run_srv, daemon=True)
             with rec.lock:
-                if rec.cancelled:
-                    raise RuntimeError("链路在建立期间被取消")
+                rec.server_thread = t_srv
+            t_srv.start()
+            started_evt.wait(timeout=2.0)
+            if is_aborted():
+                raise RuntimeError("挂载已被用户中止")
+
+            rec.remote_port = self._start_reverse_tunnel(rec, ttl_sec, cancel_check=is_aborted)
+            if is_aborted():
+                raise RuntimeError("挂载已被用户中止")
+
+            self._register_on_consumer(rec, expected_provider_id, cancel_check=is_aborted)
+            with rec.lock:
+                if is_aborted():
+                    raise RuntimeError("挂载已被用户中止")
                 rec.state = "active"
+                rec.cleanup_state = "pending"
             return {"ok": True, "link": rec.to_dto()}
         except Exception as exc:
+            err_msg = str(exc).replace(rec.token, "[REDACTED]")[:240]
             rec.teardown("disconnected")
-            return {"ok": False, "error": str(exc)[:240]}
+            return {"ok": False, "error": err_msg}
+        finally:
+            if reserved_key is not None:
+                with self.lock:
+                    self._reserved_aliases.discard(reserved_key)
 
-    def _start_reverse_tunnel(self, rec, ttl_sec):
+    def _start_reverse_tunnel(self, rec, ttl_sec, cancel_check=None):
         w_b64 = base64.b64encode(CONSUMER_WATCHDOG_PY.strip().encode("utf-8")).decode("ascii")
         c = rec.consumer_route
         if c["kind"] == "direct":
@@ -732,57 +1106,62 @@ class PeerHubDaemon:
                 'PATH="$PATH:/opt/homebrew/bin:/usr/local/bin:$HOME/.local/bin" '
                 f'python3 -B -u -c "import base64;exec(base64.b64decode(\'{w_b64}\'))" {ttl_sec}'
             )
-            argv = [
-                "ssh", "-T", "-o", "BatchMode=yes", "-o", "ExitOnForwardFailure=yes",
-                "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3",
-                "-o", "StrictHostKeyChecking=accept-new", "-o", "ForwardAgent=no",
-                "-R", f"127.0.0.1:0:127.0.0.1:{rec.hub_port}",
-            ]
-            if c.get("port") and c["port"] != "22":
-                argv += ["-p", c["port"]]
-            argv += [c["host"], remote_cmd]
-            p = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0)
-            rec.tunnel_proc = p
-            m, _ = wait_for_pattern(p, [p.stderr, p.stdout], re.compile(r"Allocated port (\d+) for remote forward", re.IGNORECASE), SSH_ALLOC_TIMEOUT_SEC)
-            wait_for_pattern(p, [p.stdout], re.compile(r"ANYWHERE_WATCHDOG_READY=1"), 8.0)
+            argv = ssh_base_args(
+                port=c.get("port"),
+                exit_on_forward_failure=True,
+                extra_opts=["-R", f"127.0.0.1:0:127.0.0.1:{rec.hub_port}"],
+            ) + ["--", c["host"], remote_cmd]
+            p = subprocess.Popen(
+                argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0, start_new_session=True
+            )
+            with rec.lock:
+                rec.tunnel_proc = p
+            m, _ = wait_for_pattern(
+                p, [p.stderr, p.stdout], re.compile(r"Allocated port (\d+) for remote forward", re.IGNORECASE),
+                SSH_ALLOC_TIMEOUT_SEC, cancel_check=cancel_check
+            )
+            wait_for_pattern(p, [p.stdout], re.compile(r"ANYWHERE_WATCHDOG_READY=1"), 8.0, cancel_check=cancel_check)
             return int(m.group(1))
 
-        # 2-hop nested SSH -R via jump host B -> consumer C
-        mid_argv = [
-            "ssh", "-N", "-T", "-o", "BatchMode=yes", "-o", "ExitOnForwardFailure=yes",
-            "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3",
-            "-o", "StrictHostKeyChecking=accept-new", "-o", "ForwardAgent=no",
-            "-R", f"127.0.0.1:0:127.0.0.1:{rec.hub_port}",
-        ]
-        if c.get("jumpPort") and c["jumpPort"] != "22":
-            mid_argv += ["-p", c["jumpPort"]]
-        mid_argv.append(c["jumpHost"])
-        mid_p = subprocess.Popen(mid_argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0)
-        rec.mid_proc = mid_p
-        m_mid, _ = wait_for_pattern(mid_p, [mid_p.stderr], re.compile(r"Allocated port (\d+) for remote forward", re.IGNORECASE), SSH_ALLOC_TIMEOUT_SEC)
+        # 2-hop nested SSH -R via jump host B -> consumer C (with SSH_AUTH_SOCK probe on jump B!)
+        mid_argv = ssh_base_args(
+            no_cmd=True,
+            port=c.get("jumpPort"),
+            exit_on_forward_failure=True,
+            extra_opts=["-R", f"127.0.0.1:0:127.0.0.1:{rec.hub_port}"],
+        ) + ["--", c["jumpHost"]]
+        mid_p = subprocess.Popen(
+            mid_argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0, start_new_session=True
+        )
+        with rec.lock:
+            rec.mid_proc = mid_p
+        m_mid, _ = wait_for_pattern(
+            mid_p, [mid_p.stderr], re.compile(r"Allocated port (\d+) for remote forward", re.IGNORECASE),
+            SSH_ALLOC_TIMEOUT_SEC, cancel_check=cancel_check
+        )
         mid_port = int(m_mid.group(1))
 
         sup_b64 = base64.b64encode(NESTED_SUPERVISOR_PY.strip().encode("utf-8")).decode("ascii")
-        sup_cmd = (
+        inner_sup = (
             'PATH="$PATH:/opt/homebrew/bin:/usr/local/bin:$HOME/.local/bin" '
-            f'python3 -B -u -c "import base64;exec(base64.b64decode(\'{sup_b64}\'))" '
+            f'exec python3 -B -u -c "import base64;exec(base64.b64decode(\'{sup_b64}\'))" '
             f"{shlex.quote(c['host'])} {shlex.quote(c.get('port') or '22')} {mid_port} {ttl_sec} {w_b64}"
         )
-        sup_argv = [
-            "ssh", "-T", "-o", "BatchMode=yes", "-o", "ServerAliveInterval=15",
-            "-o", "ServerAliveCountMax=3", "-o", "StrictHostKeyChecking=accept-new",
-            "-o", "ForwardAgent=no",
-        ]
-        if c.get("jumpPort") and c["jumpPort"] != "22":
-            sup_argv += ["-p", c["jumpPort"]]
-        sup_argv += [c["jumpHost"], sup_cmd]
-        sup_p = subprocess.Popen(sup_argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0)
-        rec.tunnel_proc = sup_p
-        m_rem, _ = wait_for_pattern(sup_p, [sup_p.stdout, sup_p.stderr], re.compile(r"ANYWHERE_REMOTE_PORT=(\d+)"), SSH_ALLOC_TIMEOUT_SEC)
-        wait_for_pattern(sup_p, [sup_p.stdout], re.compile(r"ANYWHERE_WATCHDOG_READY=1"), 8.0)
+        wrap_sh = f"exec /bin/sh -c {shlex.quote(build_agent_probe_sh() + '; ' + inner_sup)}"
+        sup_argv = ssh_base_args(port=c.get("jumpPort")) + ["--", c["jumpHost"], wrap_sh]
+        sup_p = subprocess.Popen(
+            sup_argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0, start_new_session=True
+        )
+        with rec.lock:
+            rec.tunnel_proc = sup_p
+        m_rem, _ = wait_for_pattern(
+            sup_p, [sup_p.stdout, sup_p.stderr], re.compile(r"ANYWHERE_REMOTE_PORT=(\d+)"),
+            SSH_ALLOC_TIMEOUT_SEC, cancel_check=cancel_check
+        )
+        wait_for_pattern(sup_p, [sup_p.stdout], re.compile(r"ANYWHERE_WATCHDOG_READY=1"), 8.0, cancel_check=cancel_check)
         return int(m_rem.group(1))
 
-    def _register_on_consumer(self, rec):
+    def _register_on_consumer(self, rec, expected_provider_id, cancel_check=None):
         b64_bridge = base64.b64encode(REMOTE_VIA_BRIDGE_PY.strip().encode("utf-8")).decode("ascii")
         raw_hub = re.sub(r"[^A-Za-z0-9._-]", "", read_local_core_id())[:64]
         hub_part = f"ANYWHERE_PEER_HUB={raw_hub} " if raw_hub else ""
@@ -795,7 +1174,6 @@ class PeerHubDaemon:
             f'python3 -B -u -c "import base64;exec(base64.b64decode(\'{b64_bridge}\'))" '
             f"{rec.remote_port} {shlex.quote(rec.token)}"
         )
-        # Arm watchdog and wait for explicit `ANYWHERE_ARMED=` ack BEFORE adding machine!
         with rec.lock:
             rec.remote_needs_cleanup = True
             t_proc = rec.tunnel_proc
@@ -803,7 +1181,10 @@ class PeerHubDaemon:
             raise RuntimeError("远端看门狗未就绪")
         t_proc.stdin.write(f"ARM {rec.alias} {rec.owner_tag}\n".encode("utf-8"))
         t_proc.stdin.flush()
-        wait_for_pattern(t_proc, [t_proc.stdout], re.compile(rf"ANYWHERE_ARMED={re.escape(rec.alias)}"), ARM_ACK_TIMEOUT_SEC)
+        wait_for_pattern(
+            t_proc, [t_proc.stdout], re.compile(rf"ANYWHERE_ARMED={re.escape(rec.alias)}"),
+            ARM_ACK_TIMEOUT_SEC, cancel_check=cancel_check
+        )
         with rec.lock:
             rec.watchdog_armed = True
 
@@ -813,15 +1194,67 @@ class PeerHubDaemon:
             '[ -x "$p" ] || { echo "hc not found" >&2; exit 127; }; '
             f'"$p" machine add --name {shlex.quote(rec.alias)} --via {shlex.quote(via_cmd)} --json'
         )
-        res = subprocess.run(
+        add_proc = subprocess.Popen(
             [find_hc_bin(), "exec", "--on", rec.consumer_route["name"], "--timeout", "18", "/bin/sh", "-c", add_sh],
-            capture_output=True,
-            text=True,
-            timeout=22,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            start_new_session=True,
         )
-        if res.returncode != 0:
-            err = (res.stderr or res.stdout or "").replace(rec.token, "[REDACTED]").strip()[:220]
-            raise RuntimeError(f"远端注册失败: {err or res.returncode}")
+        with rec.lock:
+            rec._add_proc = add_proc
+        try:
+            out_b, err_b = add_proc.communicate(timeout=22)
+        except subprocess.TimeoutExpired:
+            terminate_proc_group(add_proc, grace=0.4)
+            raise RuntimeError(f"在 {rec.consumer_route['name']} 上注册设备超时")
+        finally:
+            with rec.lock:
+                if rec._add_proc is add_proc:
+                    rec._add_proc = None
+
+        if cancel_check is not None and cancel_check():
+            raise RuntimeError("挂载已被用户中止")
+        if add_proc.returncode != 0:
+            err = (err_b or out_b or b"").decode("utf-8", errors="replace").replace(rec.token, "[REDACTED]").strip()[:220]
+            raise RuntimeError(f"远端注册失败: {err or add_proc.returncode}")
+
+        # Post-add liveness & identity verification: poll until state == "connected"
+        verify_sh = 'p=$(command -v hc 2>/dev/null) || p="$HOME/.local/bin/hc"; "$p" machine ls --json'
+        deadline = time.monotonic() + VERIFY_TIMEOUT_SEC
+        added = None
+        while True:
+            if cancel_check is not None and cancel_check():
+                raise RuntimeError("挂载已被用户中止")
+            vres = subprocess.run(
+                [find_hc_bin(), "exec", "--on", rec.consumer_route["name"], "--timeout", "10", "/bin/sh", "-c", verify_sh],
+                capture_output=True,
+                text=True,
+                timeout=14,
+            )
+            if vres.returncode != 0:
+                raise RuntimeError(f"无法校验 {rec.consumer_route['name']} 上的新建连接")
+            items = json.loads(vres.stdout or "{}").get("machines") or []
+            added = next((m for m in items if isinstance(m, dict) and m.get("name") == rec.alias), None)
+            st = (added or {}).get("state")
+            if added and st == "connected":
+                break
+            if not added or st not in ("connecting", "reconnecting", None, "") or time.monotonic() >= deadline:
+                detail = ((added or {}).get("error") or "").replace(rec.token, "[REDACTED]")
+                suffix = f"（{detail}）" if detail else ""
+                raise RuntimeError(f"远端反向握手未连通（状态: {st if added else 'missing'}）{suffix}")
+            time.sleep(0.3)
+
+        if expected_provider_id and added.get("id") and added.get("id") != expected_provider_id:
+            raise RuntimeError("远端校验核心身份不匹配，已自动回滚")
+
+        # Enable remote 10s ownership patrol so out-of-band removal on consumer collapses this tunnel cleanly!
+        try:
+            if t_proc.stdin and not t_proc.stdin.closed:
+                t_proc.stdin.write(b"COMMIT\n")
+                t_proc.stdin.flush()
+        except OSError:
+            pass
 
     def cmd_disconnect(self, link_id):
         with self.lock:
@@ -833,7 +1266,10 @@ class PeerHubDaemon:
 
     def cmd_disconnect_all(self):
         with self.lock:
+            self.revoke_epoch += 1
             targets = [r for r in self.links.values() if r.state in ("active", "connecting")]
+        for r in targets:
+            r.mark_cancelled()
         out = []
         for r in targets:
             r.teardown("disconnected")
@@ -842,7 +1278,7 @@ class PeerHubDaemon:
 
     def patrol_loop(self):
         while self.running:
-            time.sleep(2.0)
+            time.sleep(1.5)
             now = time.time()
             live = self.live_links()
             for r in live:

@@ -67,12 +67,12 @@ import dev.anywhere.app.ui.theme.LocalAnywhereColors
  * Apple iOS 26 Liquid Glass floating pill tab bar with:
  * - Directional specular top-edge rim lighting (zero flat gray AI borders)
  * - Satin dark obsidian / frosted porcelain vertical sheen + floating ambient elevation
- * - Physical spring-driven sliding glass lens between `脉络` and `节点`
+ * - Physical spring-driven sliding glass lens between `通知` and `节点`
  * - Detached circular Liquid Glass `+` orb with tactile spring compression
  */
 @Composable
 fun LiquidGlassDock(
-    selectedIndex: Int, // 0 = 脉络, 1 = 节点
+    selectedIndex: Int, // 0 = 通知, 1 = 节点
     pendingCount: Int,
     hasUrgentPending: Boolean,
     hasOnlineHost: Boolean,
@@ -166,7 +166,7 @@ fun LiquidGlassDock(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            // 1. Floating Dual-Segment Liquid Glass Pill (`脉络` | `节点`)
+            // 1. Floating Dual-Segment Liquid Glass Pill (`通知` | `节点`)
             Box(
                 modifier = Modifier
                     .weight(1f)
@@ -219,8 +219,8 @@ fun LiquidGlassDock(
                     // Foreground Tab Targets
                     Row(modifier = Modifier.fillMaxSize()) {
                         LiquidTabItem(
-                            iconRes = R.drawable.ic_timeline,
-                            label = "脉络",
+                            iconRes = R.drawable.ic_nav_notifications,
+                            label = "通知",
                             selected = selectedIndex == 0,
                             badgeCount = pendingCount,
                             badgeUrgent = hasUrgentPending,

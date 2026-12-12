@@ -90,6 +90,7 @@ data class ActiveTerminalUi(
     val loadedHistoryLines: Int = 1_200,
     val canLoadMoreHistory: Boolean = true,
     val isSyncingReplay: Boolean = false,
+    val openTimelineOnLaunch: Boolean = false,
 )
 
 @Immutable
@@ -106,7 +107,6 @@ data class AnywhereUiState(
     val hosts: List<HostRuntimeSnapshot> = emptyList(),
     val terminals: List<UnifiedTerminal> = emptyList(),
     val inbox: InboxSnapshot = InboxSnapshot(),
-    val focusedTimelineKey: String? = null,
     val recentKeys: List<String> = emptyList(),
     val optimisticPins: Map<String, Boolean> = emptyMap(),
     val machineProfiles: Map<String, MachineProfileDto> = emptyMap(),
@@ -179,28 +179,4 @@ data class AnywhereUiState(
                 }
             }
         }
-
-    /**
-     * Resolves the active 1v1 Timeline target:
-     * 1. Explicit [focusedTimelineKey] if still live
-     * 2. Top pending item from [inbox] (blocked -> done)
-     * 3. Most recent live terminal in [recentKeys]
-     * 4. Most active WORKING terminal -> known Agent terminal -> first live terminal
-     */
-    fun resolveFocusedTimelineTerminal(): UnifiedTerminal? {
-        val live = terminals.filter { it.record.isLive }
-        if (live.isEmpty()) return null
-        val byKey = live.associateBy { it.globalKey }
-        focusedTimelineKey?.let { key -> byKey[key]?.let { return it } }
-        inbox.items.firstOrNull()?.let { top ->
-            byKey[top.focusGlobalKey]?.let { return it }
-            byKey[top.globalKey]?.let { return it }
-        }
-        for (rk in recentKeys) {
-            byKey[rk]?.let { return it }
-        }
-        return live.firstOrNull { it.attention == EffectiveAttention.WORKING }
-            ?: live.firstOrNull { it.record.isAgent }
-            ?: live.first()
-    }
 }

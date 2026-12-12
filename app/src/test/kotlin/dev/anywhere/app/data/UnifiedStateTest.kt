@@ -7,7 +7,6 @@ import dev.anywhere.core.protocol.AgentStatus
 import dev.anywhere.core.protocol.TerminalRecord
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
-import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -99,22 +98,6 @@ class UnifiedStateTest {
         )
         assertEquals(2, snap4.count)
         assertEquals(1, snap4.doneCount)
-    }
-
-    @Test
-    fun resolveFocusedTimelineTerminalPrioritizesExplicitThenTopInboxThenWorking() {
-        val tracker = InboxTracker()
-        val tWork = term("t1", status = "working", turn = 1L)
-        val tBlocked = term("t2", status = "blocked", turn = 2L)
-        val inbox = tracker.reconcile(listOf(tWork, tBlocked), emptyMap(), emptyMap())
-
-        val autoState = AnywhereUiState(terminals = listOf(tWork, tBlocked), inbox = inbox)
-        val autoTarget = autoState.resolveFocusedTimelineTerminal()
-        assertNotNull(autoTarget)
-        assertEquals("h1::t2", autoTarget!!.globalKey)
-
-        val explicitState = autoState.copy(focusedTimelineKey = "h1::t1")
-        assertEquals("h1::t1", explicitState.resolveFocusedTimelineTerminal()!!.globalKey)
     }
 
     @Test

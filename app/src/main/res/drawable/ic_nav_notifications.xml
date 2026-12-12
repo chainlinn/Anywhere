@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <!-- Refined Apple-style notification bell matching 1.75 stroke weight -->
+    <path
+        android:pathData="M18,9.5 C18,6.186 15.314,3.5 12,3.5 C8.686,3.5 6,6.186 6,9.5 C6,13.6 4.4,15.6 3.6,16.5 C3.3,16.85 3.55,17.4 4.0,17.4 L20.0,17.4 C20.45,17.4 20.7,16.85 20.4,16.5 C19.6,15.6 18,13.6 18,9.5 Z"
+        android:strokeWidth="1.75"
+        android:strokeColor="#FFFFFFFF"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round" />
+    <path
+        android:pathData="M9.8,20.1 C10.35,20.9 11.12,21.35 12,21.35 C12.88,21.35 13.65,20.9 14.2,20.1"
+        android:strokeWidth="1.75"
+        android:strokeColor="#FFFFFFFF"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round" />
+</vector>

@@ -129,4 +129,56 @@ class PeerSignatureParserTest {
         val quotedCmd = PeerSignatureParser.buildSafeVerifyCommand("bad;cmd")
         assertTrue(quotedCmd.contains("'bad;cmd'"))
     }
+
+    @Test
+    fun resolveScopeNeighborMapSkipsRemoteTwoHopViaRelays() {
+        val now = 1_800_000_000_000L
+        val machines = listOf(
+            MachineInfo(name = "company", target = "100.124.65.70", id = "c-company", state = "connected"),
+            MachineInfo(name = "home", target = "100.64.0.2", id = "c-home", state = "connected"),
+            MachineInfo(name = "nas", target = "anytime-via home 192.168.1.9", via = true, id = "c-nas", state = "connected"),
+        )
+        val neighbors = mapOf(
+            "company" to RemoteNeighborSnapshot(
+                machineName = "company",
+                coreId = "c-company",
+                fetchedAtMs = now,
+                neighbors = listOf(
+                    // 2-hop relay entry on company -> MUST NOT show up as a 1st-hop scope peer
+                    RemoteNeighborEntry(
+                        remoteName = "nas",
+                        coreId = "c-nas",
+                        host = "192.168.1.9",
+                        sanitizedTarget = "",
+                        via = true,
+                        temporary = false,
+                        remoteState = "connected",
+                        peerSig = null,
+                    ),
+                    // Direct 1st-hop entry on company -> MUST show up
+                    RemoteNeighborEntry(
+                        remoteName = "home",
+                        coreId = "c-home",
+                        host = "100.64.0.2",
+                        sanitizedTarget = "100.64.0.2",
+                        via = false,
+                        temporary = false,
+                        remoteState = "connected",
+                        peerSig = null,
+                    ),
+                ),
+            ),
+        )
+        val resolved = PeerSignatureParser.resolveScopeNeighborMap(
+            scopeMachineName = "company",
+            allMachines = machines,
+            entryCoreId = "c-entry",
+            directParentByMachine = mapOf("company" to null, "home" to null, "nas" to "home"),
+            neighborsByMachine = neighbors,
+            livePeerLinks = emptyList(),
+            nowMs = now,
+        )
+        assertTrue("home" in resolved)
+        assertFalse("nas" in resolved)
+    }
 }

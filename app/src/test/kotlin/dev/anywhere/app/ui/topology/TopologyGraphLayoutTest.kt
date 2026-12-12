@@ -138,4 +138,146 @@ class TopologyGraphLayoutTest {
         assertTrue(sel is LinkIntentResult.SelectLocalLink)
         assertEquals("lnk-1", (sel as LinkIntentResult.SelectLocalLink).linkId)
     }
+
+    @Test
+    fun remoteViaBridgedNeighborsNeverCreateFakeDirectCrossEdges() {
+        val now = 1_800_000_000_000L
+        val cfg = IpHostConfig(id = "h1", label = "mac-mini", host = "10.0.0.1", username = "santu")
+        val host = HostRuntimeSnapshot(
+            config = cfg,
+            phase = HostConnectionPhase.CONNECTED,
+            coreId = "core-local",
+            coreName = "mac-mini",
+            machines = listOf(
+                MachineInfo(name = "company", target = "100.124.65.70", id = "core-company", state = "connected"),
+                MachineInfo(name = "home", target = "100.64.0.10", id = "core-home", state = "connected"),
+                MachineInfo(
+                    name = "home-nas",
+                    target = "anytime-via home 192.168.1.9",
+                    via = true,
+                    id = "core-nas",
+                    state = "connected",
+                ),
+            ),
+        )
+        // `company` has a 2-hop `anytime-via` entry to `home-nas` (via = true, NOT a reverse peer)
+        val neighbors = mapOf(
+            "company" to RemoteNeighborSnapshot(
+                machineName = "company",
+                coreId = "core-company",
+                fetchedAtMs = now,
+                neighbors = listOf(
+                    RemoteNeighborEntry(
+                        remoteName = "home-nas",
+                        coreId = "core-nas",
+                        host = "192.168.1.9",
+                        sanitizedTarget = "",
+                        via = true,
+                        temporary = false,
+                        remoteState = "connected",
+                        peerSig = null,
+                    ),
+                ),
+            ),
+        )
+
+        val graph = TopologyGraphLayout.build(host, emptyList(), neighbors, now)
+        // Must NOT emit a fake 1-hop solid cross edge or pollute `liveDirectedEdges`
+        assertTrue(graph.realCrossEdges.isEmpty())
+        assertTrue("company->home-nas" !in graph.liveDirectedEdges)
+        // Clicking company -> home-nas should open a real reverse draft!
+        val intent = TopologyGraphLayout.resolveLinkIntent(graph, "company", "home-nas")
+        assertTrue(intent is LinkIntentResult.OpenDraft)
+    }
+
+    @Test
+    fun entryHubInboundReverseMachineBecomesAnchoredExternalPeerNotStructuralEdge() {
+        val now = 1_800_000_000_000L
+        val cfg = IpHostConfig(id = "h1", label = "home-mac", host = "10.0.0.1", username = "santu")
+        val host = HostRuntimeSnapshot(
+            config = cfg,
+            phase = HostConnectionPhase.CONNECTED,
+            coreId = "core-home",
+            coreName = "home-mac",
+            machines = listOf(
+                MachineInfo(name = "company", target = "100.124.65.70", id = "core-company", state = "connected"),
+                MachineInfo(
+                    name = "mmm",
+                    target = "ANYTIME_PEER_ID=p777 ANYTIME_PEER_HUB=core-mmm ANYTIME_PEER_VIA=core-company ANYTIME_PEER_EXP=0 python3 ...",
+                    via = true,
+                    temporary = false,
+                    id = "core-mmm",
+                    host = "mmm.local",
+                    state = "connected",
+                ),
+            ),
+        )
+
+        val graph = TopologyGraphLayout.build(host, emptyList(), emptyMap(), now)
+        // Only `local -> company` is a permanent structural edge
+        assertEquals(1, graph.structuralEdges.size)
+        assertEquals("company", graph.structuralEdges[0].to.key)
+
+        // Inbound `mmm` appears as an inspectable & removable externalPeer anchored behind `company`
+        assertEquals(1, graph.externalPeers.size)
+        val ext = graph.externalPeers[0]
+        assertEquals("local", ext.consumerMachine)
+        assertEquals("mmm", ext.providerMachine)
+        assertEquals("company", ext.viaAnchorKey)
+        assertEquals("company", ext.from.key)
+        assertEquals("mmm", ext.to.key)
+        assertEquals("p777", ext.peerId)
+        assertEquals(PeerSignatureSource.ANYTIME, ext.source)
+    }
+
+    @Test
+    fun starOfStarsRepulsionPreventsNodeOverlapsAndRoutesAroundObstacles() {
+        val now = 1_800_000_000_000L
+        val cfg = IpHostConfig(id = "h1", label = "mac-mini", host = "10.0.0.1", username = "santu")
+        val machines = listOf(
+            MachineInfo(name = "company", target = "100.124.65.70", id = "c-1", state = "connected"),
+            MachineInfo(name = "home", target = "100.64.0.2", id = "c-2", state = "connected"),
+            MachineInfo(name = "vps-us", target = "1.2.3.4", id = "c-3", state = "connected"),
+            MachineInfo(name = "vps-jp", target = "5.6.7.8", id = "c-4", state = "connected"),
+            MachineInfo(name = "cloud-dev", target = "anytime-via company 10.1.0.1", via = true, id = "c-5", state = "connected"),
+            MachineInfo(name = "aliyun", target = "anytime-via company 10.1.0.2", via = true, id = "c-6", state = "connected"),
+            MachineInfo(name = "pve", target = "anytime-via company 10.1.0.3", via = true, id = "c-7", state = "connected"),
+            MachineInfo(name = "cpa", target = "anytime-via company 10.1.0.4", via = true, id = "c-8", state = "connected"),
+            MachineInfo(name = "gpu-01", target = "anytime-via home 192.168.1.50", via = true, id = "c-9", state = "connected"),
+            MachineInfo(name = "nas-01", target = "anytime-via home 192.168.1.51", via = true, id = "c-10", state = "connected"),
+        )
+        val host = HostRuntimeSnapshot(
+            config = cfg,
+            phase = HostConnectionPhase.CONNECTED,
+            coreId = "core-local",
+            coreName = "mac-mini",
+            machines = machines,
+        )
+
+        val graph = TopologyGraphLayout.build(host, emptyList(), emptyMap(), now)
+        assertEquals(11, graph.nodes.size)
+        assertTrue(graph.orbitRings.size >= 2)
+
+        // Verify ZERO card-to-card overlaps after 6-pass pairwise repulsion
+        for (i in graph.nodes.indices) {
+            for (j in i + 1 until graph.nodes.size) {
+                val a = graph.nodes[i]
+                val b = graph.nodes[j]
+                val overlapX = a.x < b.right && b.x < a.right
+                val overlapY = a.y < b.bottom && b.y < a.bottom
+                assertTrue("Nodes ${a.key} and ${b.key} must not overlap", !(overlapX && overlapY))
+            }
+        }
+
+        // Verify obstacle-aware peer arc avoids a directly intervening card
+        val left = TopoNode(key = "a", label = "a", subtitle = "", glyph = TopoNodeGlyph.VPS, connected = true, rowTier = 1, parentKey = "local", x = 40f, y = 200f)
+        val mid = TopoNode(key = "mid", label = "mid", subtitle = "", glyph = TopoNodeGlyph.HUB, connected = true, rowTier = 0, parentKey = null, x = 260f, y = 200f)
+        val right = TopoNode(key = "b", label = "b", subtitle = "", glyph = TopoNodeGlyph.VPS, connected = true, rowTier = 1, parentKey = "local", x = 480f, y = 200f)
+        val arc = TopologyGraphLayout.computePeerArc(left, right, listOf(left, mid, right), slotIndex = 0)
+        assertEquals(0, TopologyGraphLayout.scoreArcObstacles(arc, left.key, right.key, listOf(left, mid, right)))
+
+        // Verify dynamic transit trust note
+        assertTrue(TopologyGraphLayout.describePeerTrustNote(graph, "cloud-dev", "local").contains("经 company 中转"))
+        assertTrue(TopologyGraphLayout.describePeerTrustNote(graph, "company", "local").contains("入口中枢直连中转"))
+    }
 }

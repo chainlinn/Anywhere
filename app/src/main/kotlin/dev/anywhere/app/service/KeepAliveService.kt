@@ -159,7 +159,7 @@ class KeepAliveService : Service() {
         val title = when {
             pending > 0 -> "Anywhere · $pending 项待处理"
             online <= 0 && reconnecting > 0 -> "Anywhere · 正在重连"
-            else -> "Anywhere · 脉络"
+            else -> "Anywhere · 在线"
         }
         val body = when {
             online > 0 && reconnecting > 0 -> "$online 个节点在线 · $reconnecting 个重连中"

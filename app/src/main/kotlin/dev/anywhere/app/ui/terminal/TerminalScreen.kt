@@ -208,7 +208,7 @@ fun TerminalScreen(
     var dpadOpen by remember { mutableStateOf(false) }
     var menuExpanded by remember { mutableStateOf(false) }
     var confirmKillOpen by remember { mutableStateOf(false) }
-    var timelineOpen by remember(terminal.globalKey) { mutableStateOf(false) }
+    var timelineOpen by remember(terminal.globalKey) { mutableStateOf(terminal.openTimelineOnLaunch) }
     var copyOverlayPayload by remember(terminal.globalKey) {
         mutableStateOf<Pair<VtLogicalTextSnapshot, EditorialDocument>?>(null)
     }

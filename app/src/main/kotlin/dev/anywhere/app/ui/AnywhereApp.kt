@@ -60,17 +60,17 @@ import dev.anywhere.app.ui.components.UpdateGlassDialog
 import dev.anywhere.app.ui.hosts.AddEditHostDialog
 import dev.anywhere.app.ui.hosts.DeviceKeyDialog
 import dev.anywhere.app.ui.hosts.HostKeyVerifyDialog
+import dev.anywhere.app.ui.notifications.NotificationsScreen
 import dev.anywhere.app.ui.spaces.SpacesScreen
 import dev.anywhere.app.ui.terminal.TerminalScreen
 import dev.anywhere.app.ui.theme.AnywhereTheme
 import dev.anywhere.app.ui.theme.LocalAnywhereColors
-import dev.anywhere.app.ui.timeline.TimelineScreen
 import dev.anywhere.app.ui.topology.TopologyOverlayScreen
 import dev.anywhere.core.ssh.IpHostConfig
 import kotlinx.coroutines.delay
 
 private enum class BottomTab {
-    TIMELINE,
+    NOTIFICATIONS,
     SPACES,
 }
 
@@ -79,7 +79,7 @@ fun AnywhereApp(repository: AnywhereRepository) {
     val state by repository.state.collectAsState()
     val frameTickState = repository.terminalFrameTick.collectAsState()
 
-    var currentTab by remember { mutableStateOf(BottomTab.TIMELINE) }
+    var currentTab by remember { mutableStateOf(BottomTab.NOTIFICATIONS) }
     var hostEditorTarget by remember { mutableStateOf<IpHostConfig?>(null) }
     var showHostEditor by remember { mutableStateOf(false) }
     var showQuickCreate by remember { mutableStateOf(false) }
@@ -92,7 +92,7 @@ fun AnywhereApp(repository: AnywhereRepository) {
     val imeVisible = WindowInsets.ime.getBottom(density) > WindowInsets.navigationBars.getBottom(density)
 
     // Hoisted scroll states preserve exact scroll position across tab switches with zero jank
-    val timelineListState = rememberLazyListState()
+    val notificationsListState = rememberLazyListState()
     val spacesListState = rememberLazyListState()
     var spacesVisited by remember { mutableStateOf(false) }
     if (currentTab == BottomTab.SPACES) {
@@ -142,10 +142,10 @@ fun AnywhereApp(repository: AnywhereRepository) {
                     .background(c.background)
                     .statusBarsPadding(),
             ) {
-                val timelineAlpha by animateFloatAsState(
-                    targetValue = if (currentTab == BottomTab.TIMELINE) 1f else 0f,
+                val notificationsAlpha by animateFloatAsState(
+                    targetValue = if (currentTab == BottomTab.NOTIFICATIONS) 1f else 0f,
                     animationSpec = tween(durationMillis = 140),
-                    label = "tab-timeline-alpha",
+                    label = "tab-notifications-alpha",
                 )
                 val spacesAlpha by animateFloatAsState(
                     targetValue = if (currentTab == BottomTab.SPACES) 1f else 0f,
@@ -153,31 +153,27 @@ fun AnywhereApp(repository: AnywhereRepository) {
                     label = "tab-spaces-alpha",
                 )
 
-                // Tab 0: 脉络 (Unified iOS Stacked Notification Deck + 1v1 Heartbeat Timeline)
+                // Tab 0: 通知 (Minimal Global Notification Center; 1v1 Timeline lives inside Terminal)
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
-                        .zIndex(if (currentTab == BottomTab.TIMELINE) 1f else 0f)
-                        .graphicsLayer { alpha = timelineAlpha }
+                        .zIndex(if (currentTab == BottomTab.NOTIFICATIONS) 1f else 0f)
+                        .graphicsLayer { alpha = notificationsAlpha }
                         .background(c.background)
                         .consumeBackgroundTouches(),
                 ) {
-                    TimelineScreen(
+                    NotificationsScreen(
                         state = state,
-                        isActiveTab = currentTab == BottomTab.TIMELINE && activeTerminal == null && topologyOverlayTarget == null,
-                        listState = timelineListState,
-                        onFocusTerminal = { key -> repository.focusTimelineTerminal(key) },
+                        listState = notificationsListState,
                         onOpenTerminal = { key -> repository.openTerminal(key) },
                         onDismissDone = { key -> repository.dismissInboxDone(key) },
                         onUndoDismiss = { repository.undoLastDismiss() },
-                        onTogglePinTerminal = { key -> repository.togglePinTerminal(key) },
-                        onRefreshTimeline = { key, forceAi -> repository.refreshTerminalTimeline(key, forceAiBrief = forceAi) },
-                        onPinTimelineSession = { key, path -> repository.pinTerminalTimelineSession(key, path) },
+                        onEnsureSummaries = { repository.ensureRadarSummaries(force = false) },
+                        onRefreshSummaries = { repository.refreshAllSummaries() },
                         onOpenAddHost = {
                             hostEditorTarget = null
                             showHostEditor = true
                         },
-                        onShowToast = { msg -> repository.showToast(msg) },
                     )
                 }
 
@@ -208,8 +204,7 @@ fun AnywhereApp(repository: AnywhereRepository) {
                             onOpenTerminal = { key -> repository.openTerminal(key) },
                             onSpawnShell = { hostId, machine, cwd -> repository.spawnShellOnHost(hostId, machine, cwd) },
                             onInspectTimeline = { term ->
-                                repository.focusTimelineTerminal(term.globalKey)
-                                currentTab = BottomTab.TIMELINE
+                                repository.openTerminal(term.globalKey, openTimeline = true)
                             },
                             onTogglePinTerminal = { key -> repository.togglePinTerminal(key) },
                             onDismissDone = { key -> repository.dismissInboxDone(key) },
@@ -243,13 +238,13 @@ fun AnywhereApp(repository: AnywhereRepository) {
                         .zIndex(2f),
                 ) {
                     LiquidGlassDock(
-                        selectedIndex = if (currentTab == BottomTab.TIMELINE) 0 else 1,
+                        selectedIndex = if (currentTab == BottomTab.NOTIFICATIONS) 0 else 1,
                         pendingCount = state.pendingCount,
                         hasUrgentPending = state.blockedCount > 0,
                         hasOnlineHost = state.onlineHostCount > 0,
                         showBottomScrim = true,
                         onSelectIndex = { idx ->
-                            currentTab = if (idx == 0) BottomTab.TIMELINE else BottomTab.SPACES
+                            currentTab = if (idx == 0) BottomTab.NOTIFICATIONS else BottomTab.SPACES
                         },
                         onActionClick = {
                             val hasOnlineHost = state.hosts.any { it.phase == HostConnectionPhase.CONNECTED }

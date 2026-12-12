@@ -181,6 +181,13 @@ class HostSession(
         return ms
     }
 
+    suspend fun refreshMachinesNow(): List<MachineInfo>? {
+        val client = currentClient() ?: return null
+        val fresh = runCatching { client.listMachines() }.getOrNull() ?: return null
+        _snapshot.update { it.copy(machines = fresh) }
+        return fresh
+    }
+
     private fun abortActiveConnections() {
         val oldClient = activeClient
         activeClient = null

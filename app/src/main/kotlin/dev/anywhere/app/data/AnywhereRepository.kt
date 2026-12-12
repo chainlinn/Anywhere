@@ -11,6 +11,7 @@ import dev.anywhere.app.data.timeline.TimelineBrief
 import dev.anywhere.app.data.timeline.TimelineEngine
 import dev.anywhere.app.data.topology.ConnectPeerRequest
 import dev.anywhere.app.data.topology.NativePeerEngine
+import dev.anywhere.app.data.topology.PeerSignatureParser
 import dev.anywhere.app.data.topology.RemoteNeighborSnapshot
 import dev.anywhere.app.service.KeepAliveService
 import dev.anywhere.app.ui.topology.TopoExternalPeer
@@ -82,6 +83,7 @@ class AnywhereRepository(private val appContext: Context) {
     private val inFlightCardKeys = ConcurrentHashMap.newKeySet<String>()
     private val cardSummaryGate = Semaphore(2)
     private val neighborProbeGate = Semaphore(3)
+    private val inFlightTopologyRefreshHosts = ConcurrentHashMap.newKeySet<String>()
     private val persistMutex = Mutex()
 
     // Local-only timeline session pins & persistent AI session brief cache
@@ -448,16 +450,6 @@ class AnywhereRepository(private val appContext: Context) {
 
     fun showToast(msg: String) {
         flashToast(msg)
-    }
-
-    fun focusTimelineTerminal(globalKey: String?, autoRefresh: Boolean = true) {
-        _state.update { it.copy(focusedTimelineKey = globalKey) }
-        if (globalKey != null) {
-            recordRecent(globalKey)
-            if (autoRefresh) {
-                refreshTerminalTimeline(globalKey, forceAiBrief = false)
-            }
-        }
     }
 
     // ---- Space Machine Profile, Expansion & On-Demand RTT Probing ----
@@ -986,8 +978,6 @@ class AnywhereRepository(private val appContext: Context) {
                 }
             }
 
-            val nextFocusedKey = cur.focusedTimelineKey?.takeIf { it in liveByKey }
-
             val updatedActive = cur.activeTerminal?.let { act ->
                 val hostSnap = allHosts.find { it.config.id == act.hostId }
                 val hostHardPaused = sessions[act.hostId]?.isHardPaused() == true
@@ -1021,7 +1011,6 @@ class AnywhereRepository(private val appContext: Context) {
                 hosts = allHosts,
                 terminals = unified,
                 inbox = nextInbox,
-                focusedTimelineKey = nextFocusedKey,
                 optimisticPins = cleanedPins,
                 activeTerminal = updatedActive,
             )
@@ -1080,8 +1069,7 @@ class AnywhereRepository(private val appContext: Context) {
             attention == EffectiveAttention.WORKING
         ) {
             ensureRadarSummaries(force = false)
-            val focusedKey = _state.value.resolveFocusedTimelineTerminal()?.globalKey
-            if (focusedKey == globalKey) {
+            if (_state.value.activeTerminal?.globalKey == globalKey) {
                 refreshTerminalTimeline(globalKey, forceAiBrief = false)
             }
         }
@@ -1221,11 +1209,10 @@ class AnywhereRepository(private val appContext: Context) {
 
     // ---- Live 120Hz Interactive Terminal Controller ----
 
-    fun openTerminal(globalKey: String, cols: Int = 60, rows: Int = 28) {
+    fun openTerminal(globalKey: String, cols: Int = 60, rows: Int = 28, openTimeline: Boolean = false) {
         val term = _state.value.terminals.find { it.globalKey == globalKey } ?: return
         detachActiveTerminal()
         recordRecent(globalKey)
-        _state.update { it.copy(focusedTimelineKey = globalKey) }
 
         val fitMode = _state.value.fitPhoneOnOpen
         val initCols = if (fitMode) cols.coerceIn(30, 200) else term.record.cols.coerceIn(40, 240)
@@ -1265,8 +1252,12 @@ class AnywhereRepository(private val appContext: Context) {
                     loadedHistoryLines = historyLines,
                     canLoadMoreHistory = historyLines < MAX_EXPANDED_HISTORY_LINES,
                     isSyncingReplay = hasWarmCache,
+                    openTimelineOnLaunch = openTimeline,
                 ),
             )
+        }
+        if (openTimeline) {
+            refreshTerminalTimeline(globalKey, forceAiBrief = false)
         }
 
         // Per Minimum Mental Model ("跳转不代表已处理"): peeking at a terminal records Recent
@@ -1907,48 +1898,61 @@ class AnywhereRepository(private val appContext: Context) {
         val session = sessions[hostId] ?: return
         val client = session.currentClient() ?: return
         if (client.isClosed) return
+        if (!forceNeighbors && !inFlightTopologyRefreshHosts.add(hostId)) return
 
         scope.launch(Dispatchers.IO) {
-            val snap = session.snapshot.value
-            val capJob = async { peerEngine.checkHubEligibility(client) }
-            val linksJob = async { peerEngine.listPeers(client) }
-            val cap = capJob.await()
-            val links = linksJob.await()
+            try {
+                val prevCap = _state.value.peerCapabilityByHost[hostId]
+                val needCapCheck = forceNeighbors || prevCap == null || !prevCap.checked || !prevCap.available
+                val capJob = if (needCapCheck) async { peerEngine.checkHubEligibility(client) } else null
+                val linksJob = async { peerEngine.listPeers(client) }
+                val machinesJob = if (forceNeighbors) async { session.refreshMachinesNow() } else null
+                val cap = capJob?.await() ?: prevCap
+                val links = linksJob.await()
+                val freshMachines = machinesJob?.await() ?: session.snapshot.value.machines
 
-            _state.update { s ->
-                s.copy(
-                    peerCapabilityByHost = s.peerCapabilityByHost + (hostId to cap),
-                    peerLinksByHost = s.peerLinksByHost + (hostId to links),
-                )
-            }
-
-            // Read-only 1st-hop neighbor probing across online machines (respecting 90s TTL unless forced)
-            val now = System.currentTimeMillis()
-            val existing = _state.value.neighborsByHost[hostId].orEmpty()
-            val toProbe = snap.machines
-                .filter { it.isConnected && it.name.isNotBlank() }
-                .filter { m ->
-                    if (forceNeighbors) return@filter true
-                    val prev = existing[m.name]
-                    prev == null || (now - prev.fetchedAtMs) >= NEIGHBOR_CACHE_TTL_MS
+                _state.update { s ->
+                    s.copy(
+                        peerCapabilityByHost = if (cap != null) s.peerCapabilityByHost + (hostId to cap) else s.peerCapabilityByHost,
+                        peerLinksByHost = s.peerLinksByHost + (hostId to links),
+                    )
                 }
-            if (toProbe.isEmpty()) return@launch
 
-            val results: List<RemoteNeighborSnapshot> = coroutineScope {
-                toProbe.map { m ->
-                    async {
-                        neighborProbeGate.withPermit {
-                            peerEngine.probeMachineNeighbors(client, m.name)
-                        }
+                // Read-only 1st-hop neighbor probing across online permanent machines (excluding temporary/inbound reverse mounts)
+                val now = System.currentTimeMillis()
+                val existing = _state.value.neighborsByHost[hostId].orEmpty()
+                val toProbe = freshMachines
+                    .filter { m ->
+                        m.isConnected &&
+                            m.name.isNotBlank() &&
+                            !m.temporary &&
+                            !PeerSignatureParser.isInboundReverseMachine(m)
                     }
-                }.awaitAll()
-            }
-            _state.update { s ->
-                val merged = LinkedHashMap<String, RemoteNeighborSnapshot>(s.neighborsByHost[hostId].orEmpty())
-                for (r in results) {
-                    merged[r.machineName] = r
+                    .filter { m ->
+                        if (forceNeighbors) return@filter true
+                        val prev = existing[m.name]
+                        prev == null || (now - prev.fetchedAtMs) >= NEIGHBOR_CACHE_TTL_MS
+                    }
+                if (toProbe.isEmpty()) return@launch
+
+                val results: List<RemoteNeighborSnapshot> = coroutineScope {
+                    toProbe.map { m ->
+                        async {
+                            neighborProbeGate.withPermit {
+                                peerEngine.probeMachineNeighbors(client, m.name)
+                            }
+                        }
+                    }.awaitAll()
                 }
-                s.copy(neighborsByHost = s.neighborsByHost + (hostId to merged))
+                _state.update { s ->
+                    val merged = LinkedHashMap<String, RemoteNeighborSnapshot>(s.neighborsByHost[hostId].orEmpty())
+                    for (r in results) {
+                        merged[r.machineName] = r
+                    }
+                    s.copy(neighborsByHost = s.neighborsByHost + (hostId to merged))
+                }
+            } finally {
+                inFlightTopologyRefreshHosts.remove(hostId)
             }
         }
     }
@@ -1984,7 +1988,8 @@ class AnywhereRepository(private val appContext: Context) {
                 )
             }
             val msg = if (res.ok) {
-                "已反向挂载 ${request.alias} 到 ${request.consumer}"
+                val finalAlias = res.link?.alias?.takeIf { it.isNotBlank() } ?: request.alias.ifBlank { "peer" }
+                "已在 ${request.consumer} 挂载 HC 设备「$finalAlias」"
             } else {
                 res.error ?: "反向挂载失败"
             }
@@ -2022,7 +2027,19 @@ class AnywhereRepository(private val appContext: Context) {
                     neighborsByHost = nextNeighbors,
                 )
             }
-            onDone(if (res.ok) "已干净断开反向通道" else (res.error ?: "断开失败"))
+            val msg = if (!res.ok) {
+                res.error ?: "断开失败"
+            } else {
+                val alias = res.link?.alias?.takeIf { it.isNotBlank() } ?: "设备"
+                val machine = res.link?.consumer?.machine ?: consumerName ?: "远端"
+                when (res.link?.cleanupState) {
+                    "removed" -> "已断开并从 $machine 移除设备「$alias」"
+                    "cleaning" -> "已切断中枢桥接 · 远端设备「$alias」正在清理"
+                    null -> "已断开反向通道"
+                    else -> "已切断中枢桥接，但 $machine 上「$alias」移除未确认，请检查远端 hc machine ls"
+                }
+            }
+            onDone(msg)
         }
     }
 
@@ -2042,7 +2059,17 @@ class AnywhereRepository(private val appContext: Context) {
                 s.copy(peerLinksByHost = s.peerLinksByHost + (hostId to refreshedLinks))
             }
             refreshTopologyHost(hostId, forceNeighbors = true)
-            onDone(if (res.ok) "已断开全部本地发起的反向通道" else (res.error ?: "操作失败"))
+            val msg = if (!res.ok) {
+                res.error ?: "操作失败"
+            } else {
+                val unconfirmed = res.links.filter { it.cleanupState != null && it.cleanupState != "removed" }
+                when {
+                    unconfirmed.isEmpty() -> "已断开全部反向 HC 链路并移除远端临时设备"
+                    unconfirmed.all { it.cleanupState == "cleaning" } -> "已切断全部中枢桥接 · ${unconfirmed.size} 条远端设备正在清理"
+                    else -> "已切断全部中枢桥接，但有 ${unconfirmed.size} 条远端设备未确认移除"
+                }
+            }
+            onDone(msg)
         }
     }
 
@@ -2064,18 +2091,23 @@ class AnywhereRepository(private val appContext: Context) {
                 peerId = ext.peerId,
                 source = ext.source,
             )
-            val refreshedNeighbor = runCatching {
-                peerEngine.probeMachineNeighbors(client, ext.consumerMachine)
-            }.getOrNull()
-            if (refreshedNeighbor != null) {
-                _state.update { s ->
-                    val map = LinkedHashMap<String, RemoteNeighborSnapshot>(s.neighborsByHost[hostId].orEmpty())
-                    map[ext.consumerMachine] = refreshedNeighbor
-                    s.copy(neighborsByHost = s.neighborsByHost + (hostId to map))
+            if (ext.consumerMachine == "local") {
+                sessions[hostId]?.refreshMachinesNow()
+            } else {
+                val refreshedNeighbor = runCatching {
+                    peerEngine.probeMachineNeighbors(client, ext.consumerMachine)
+                }.getOrNull()
+                if (refreshedNeighbor != null) {
+                    _state.update { s ->
+                        val map = LinkedHashMap<String, RemoteNeighborSnapshot>(s.neighborsByHost[hostId].orEmpty())
+                        map[ext.consumerMachine] = refreshedNeighbor
+                        s.copy(neighborsByHost = s.neighborsByHost + (hostId to map))
+                    }
                 }
             }
             if (res.isSuccess) {
-                onDone(true, "已从 ${ext.consumerMachine} 移除临时挂载 ${ext.alias}")
+                val loc = if (ext.consumerMachine == "local") "入口中枢" else ext.consumerMachine
+                onDone(true, "已从 $loc 移除临时设备「${ext.alias}」")
             } else {
                 onDone(false, res.exceptionOrNull()?.message ?: "移除失败")
             }
