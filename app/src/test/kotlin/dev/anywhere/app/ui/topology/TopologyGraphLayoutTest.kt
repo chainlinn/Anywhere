@@ -280,4 +280,46 @@ class TopologyGraphLayoutTest {
         assertTrue(TopologyGraphLayout.describePeerTrustNote(graph, "cloud-dev", "local").contains("经 company 中转"))
         assertTrue(TopologyGraphLayout.describePeerTrustNote(graph, "company", "local").contains("入口中枢直连中转"))
     }
+
+    @Test
+    fun jacobiRepulsionKeepsSymmetricTenNodeStarMirrorAlignedAndTightBounds() {
+        val now = 1_800_000_000_000L
+        val cfg = IpHostConfig(id = "h1", label = "dev", host = "100.123.104.8", username = "santu")
+        val host = HostRuntimeSnapshot(
+            config = cfg,
+            phase = HostConnectionPhase.CONNECTED,
+            coreId = "core-dev",
+            coreName = "dev",
+            machines = listOf(
+                MachineInfo(name = "bohrium", target = "70.20.99.5", id = "c-1", state = "connected"),
+                MachineInfo(name = "pve", target = "100.115.174.120", id = "c-2", state = "connected"),
+                MachineInfo(name = "stt", target = "100.64.0.9", id = "c-3", state = "connected"),
+                MachineInfo(name = "company", target = "100.124.65.70", id = "c-4", state = "connected"),
+                MachineInfo(name = "cloud-dev", target = "anytime-via company rf-dev.company.lan", via = true, id = "c-5", state = "connected"),
+                MachineInfo(name = "company-aliyun", target = "anytime-via company 8.148.254.43", via = true, id = "c-6", state = "connected"),
+                MachineInfo(name = "company-cpa", target = "anytime-via company 38.207.186.191", via = true, id = "c-7", state = "connected"),
+                MachineInfo(name = "company-pve", target = "anytime-via company 100.64.195.58", via = true, id = "c-8", state = "connected"),
+                MachineInfo(name = "fnos", target = "anytime-via company 192.168.1.9", via = true, id = "c-9", state = "connected"),
+            ),
+        )
+
+        val graph = TopologyGraphLayout.build(host, emptyList(), emptyMap(), now)
+        assertEquals(10, graph.nodes.size)
+
+        // Exact left-right mirror symmetry after Jacobi simultaneous repulsion
+        val bohrium = graph.byKey.getValue("bohrium")
+        val stt = graph.byKey.getValue("stt")
+        val fnos = graph.byKey.getValue("fnos")
+        val cloudDev = graph.byKey.getValue("cloud-dev")
+        val companyPve = graph.byKey.getValue("company-pve")
+        val companyAliyun = graph.byKey.getValue("company-aliyun")
+        assertTrue("bohrium and stt should be vertically aligned", kotlin.math.abs(bohrium.cy - stt.cy) < 0.05f)
+        assertTrue("fnos and cloud-dev should be vertically aligned", kotlin.math.abs(fnos.cy - cloudDev.cy) < 0.05f)
+        assertTrue("company-pve and company-aliyun should be vertically aligned", kotlin.math.abs(companyPve.cy - companyAliyun.cy) < 0.05f)
+
+        // Tight contentBounds strictly narrower than padded canvas so fitCamera frames closely
+        assertTrue(graph.contentMinX > 0f)
+        assertTrue(graph.contentMaxX < graph.canvasWidth)
+        assertTrue((graph.contentMaxX - graph.contentMinX) < graph.canvasWidth - 100f)
+    }
 }

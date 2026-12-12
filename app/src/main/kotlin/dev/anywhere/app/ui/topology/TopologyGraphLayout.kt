@@ -119,6 +119,10 @@ data class TopoGraphModel(
     val edgeAliases: Map<String, String>,
     val canvasWidth: Float,
     val canvasHeight: Float,
+    val contentMinX: Float = 0f,
+    val contentMinY: Float = 0f,
+    val contentMaxX: Float = canvasWidth,
+    val contentMaxY: Float = canvasHeight,
     val nextExpiryMs: Long? = null,
 )
 
@@ -134,10 +138,10 @@ sealed interface LinkIntentResult {
     ) : LinkIntentResult
 }
 
-const val HUB_W = 158f
-const val HUB_H = 56f
-const val NODE_W = 148f
-const val NODE_H = 48f
+const val HUB_W = 160f
+const val HUB_H = 58f
+const val NODE_W = 152f
+const val NODE_H = 52f
 
 /**
  * Pure-Kotlin Center-Outward Star-of-Stars mobile topology layout & obstacle-aware routing engine:
@@ -153,7 +157,7 @@ object TopologyGraphLayout {
 
     private const val CANVAS_PAD_X = 96f
     private const val CANVAS_PAD_Y = 88f
-    private const val REPULSION_PASSES = 6
+    private const val REPULSION_PASSES = 8
     private const val REPULSION_GAP_X = 22f
     private const val REPULSION_GAP_Y = 18f
 
@@ -432,8 +436,12 @@ object TopologyGraphLayout {
             placed.add(MutablePlacedNode(node, cx, cy))
         }
 
-        // 6-pass pairwise rectangle repulsion so node cards NEVER overlap regardless of node count
+        // Simultaneous (Jacobi) pairwise rectangle repulsion so cards NEVER overlap AND symmetric branches stay 100% mirror-aligned!
+        val dispX = FloatArray(placed.size)
+        val dispY = FloatArray(placed.size)
         repeat(REPULSION_PASSES) {
+            dispX.fill(0f)
+            dispY.fill(0f)
             for (i in placed.indices) {
                 for (j in i + 1 until placed.size) {
                     val a = placed[i]
@@ -448,27 +456,35 @@ object TopologyGraphLayout {
                         val aFixed = a.key == "local"
                         val bFixed = b.key == "local"
                         if (ox < oy) {
-                            val push = ox * 0.55f * if (dx >= 0f) 1f else -1f
+                            val sign = if (dx >= 0f) 1f else -1f
+                            val push = ox * 0.5f * sign
                             when {
                                 !aFixed && !bFixed -> {
-                                    a.cx -= push
-                                    b.cx += push
+                                    dispX[i] -= push
+                                    dispX[j] += push
                                 }
-                                aFixed -> b.cx += push * 2f
-                                bFixed -> a.cx -= push * 2f
+                                aFixed -> dispX[j] += push * 2f
+                                bFixed -> dispX[i] -= push * 2f
                             }
                         } else {
-                            val push = oy * 0.55f * if (dy >= 0f) 1f else -1f
+                            val sign = if (dy >= 0f) 1f else -1f
+                            val push = oy * 0.5f * sign
                             when {
                                 !aFixed && !bFixed -> {
-                                    a.cy -= push
-                                    b.cy += push
+                                    dispY[i] -= push
+                                    dispY[j] += push
                                 }
-                                aFixed -> b.cy += push * 2f
-                                bFixed -> a.cy -= push * 2f
+                                aFixed -> dispY[j] += push * 2f
+                                bFixed -> dispY[i] -= push * 2f
                             }
                         }
                     }
+                }
+            }
+            for (k in placed.indices) {
+                if (placed[k].key != "local") {
+                    placed[k].cx += dispX[k]
+                    placed[k].cy += dispY[k]
                 }
             }
         }
@@ -495,6 +511,10 @@ object TopologyGraphLayout {
         val orbitRings = rawRings.map { it.copy(cx = it.cx + shiftX, cy = it.cy + shiftY) }
         val byKey = positioned.associateBy { it.key }
         val hubNode = byKey.getValue("local")
+        val contentMinX = positioned.minOfOrNull { it.x } ?: 0f
+        val contentMinY = positioned.minOfOrNull { it.y } ?: 0f
+        val contentMaxX = positioned.maxOfOrNull { it.right } ?: canvasW
+        val contentMaxY = positioned.maxOfOrNull { it.bottom } ?: canvasH
 
         // Complete byCoreId with inbound reverse machines too (strictly after transit-anchor resolution)
         for (m in visibleMachines) {
@@ -670,6 +690,10 @@ object TopologyGraphLayout {
             edgeAliases = edgeAliases,
             canvasWidth = canvasW,
             canvasHeight = canvasH,
+            contentMinX = contentMinX,
+            contentMinY = contentMinY,
+            contentMaxX = contentMaxX,
+            contentMaxY = contentMaxY,
             nextExpiryMs = nextExpiryMs,
         )
     }

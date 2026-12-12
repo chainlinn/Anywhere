@@ -80,6 +80,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.PlatformTextStyle
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -307,7 +308,6 @@ fun TopologyOverlayScreen(
                     Text(
                         text = when {
                             linkSourceKey != null -> "已选起点 ${graph.byKey[linkSourceKey]?.label ?: linkSourceKey} · 点选目标节点连线"
-                            statusNotice != null -> statusNotice!!
                             capability != null && capability.checked && !capability.available -> capability.error ?: "当前中枢暂不支持建链"
                             else -> "依次点选两台在线节点，建立双向 / 跨节点 HC 发现"
                         },
@@ -429,18 +429,24 @@ fun TopologyOverlayScreen(
             ) {
                 val viewW = constraints.maxWidth.toFloat().coerceAtLeast(1f)
                 val viewH = constraints.maxHeight.toFloat().coerceAtLeast(1f)
-                val canvasWPx = with(density) { graph.canvasWidth.dp.toPx() }
-                val canvasHPx = with(density) { graph.canvasHeight.dp.toPx() }
+                val dpScale = density.density
+                val contentWPx = (graph.contentMaxX - graph.contentMinX).coerceAtLeast(HUB_W) * dpScale
+                val contentHPx = (graph.contentMaxY - graph.contentMinY).coerceAtLeast(HUB_H) * dpScale
+                val contentCenterXPx = ((graph.contentMinX + graph.contentMaxX) / 2f) * dpScale
+                val contentCenterYPx = ((graph.contentMinY + graph.contentMaxY) / 2f) * dpScale
 
                 fun fitCamera() {
-                    val s = minOf(viewW / canvasWPx, viewH / canvasHPx, 1.05f).coerceIn(0.45f, 1.35f)
+                    val marginPx = with(density) { 18.dp.toPx() }
+                    val availW = (viewW - marginPx * 2f).coerceAtLeast(1f)
+                    val availH = (viewH - marginPx * 2f).coerceAtLeast(1f)
+                    val s = minOf(availW / contentWPx, availH / contentHPx, 1.08f).coerceIn(0.45f, 1.35f)
                     zoom = s
-                    panX = (viewW - canvasWPx * s) / 2f
-                    panY = (viewH - canvasHPx * s) / 2f
+                    panX = viewW / 2f - contentCenterXPx * s
+                    panY = viewH / 2f - contentCenterYPx * s
                 }
 
-                // Automatically refit whenever viewport or graph bounds expand until user manually pans/zooms
-                LaunchedEffect(selectedHostId, viewW, viewH, canvasWPx, canvasHPx, userInteractedCamera) {
+                // Automatically refit whenever viewport or tight content bounds change until user manually pans/zooms
+                LaunchedEffect(selectedHostId, viewW, viewH, contentWPx, contentHPx, userInteractedCamera) {
                     if (!userInteractedCamera && viewW > 1f && viewH > 1f) {
                         fitCamera()
                     }
@@ -451,10 +457,11 @@ fun TopologyOverlayScreen(
                         .fillMaxSize()
                         .pointerInput(selectedHostId) {
                             detectTapGestures {
-                                if (linkSourceKey != null || selectedLinkId != null || selectedExtId != null) {
+                                if (linkSourceKey != null || selectedLinkId != null || selectedExtId != null || statusNotice != null) {
                                     linkSourceKey = null
                                     selectedLinkId = null
                                     selectedExtId = null
+                                    statusNotice = null
                                     confirmExternalRemove = false
                                 }
                             }
@@ -471,7 +478,57 @@ fun TopologyOverlayScreen(
                             }
                         },
                 ) {
-                    val dpScale = density.density
+                    val hubTitleStyle = remember(density) {
+                        with(density) {
+                            TextStyle(
+                                fontSize = 12.5.dp.toSp(),
+                                lineHeight = 16.dp.toSp(),
+                                fontWeight = FontWeight.SemiBold,
+                                platformStyle = PlatformTextStyle(includeFontPadding = false),
+                            )
+                        }
+                    }
+                    val nodeTitleStyle = remember(density) {
+                        with(density) {
+                            TextStyle(
+                                fontSize = 12.dp.toSp(),
+                                lineHeight = 15.5.dp.toSp(),
+                                fontWeight = FontWeight.SemiBold,
+                                platformStyle = PlatformTextStyle(includeFontPadding = false),
+                            )
+                        }
+                    }
+                    val nodeSubStyle = remember(density) {
+                        with(density) {
+                            TextStyle(
+                                fontSize = 10.dp.toSp(),
+                                lineHeight = 13.5.dp.toSp(),
+                                fontFamily = FontFamily.Monospace,
+                                platformStyle = PlatformTextStyle(includeFontPadding = false),
+                            )
+                        }
+                    }
+                    val nodeBadgeStyle = remember(density) {
+                        with(density) {
+                            TextStyle(
+                                fontSize = 9.dp.toSp(),
+                                lineHeight = 11.dp.toSp(),
+                                fontWeight = FontWeight.SemiBold,
+                                platformStyle = PlatformTextStyle(includeFontPadding = false),
+                            )
+                        }
+                    }
+                    val focalAliasStyle = remember(density) {
+                        with(density) {
+                            TextStyle(
+                                fontSize = 9.5.dp.toSp(),
+                                lineHeight = 12.dp.toSp(),
+                                fontFamily = FontFamily.Monospace,
+                                fontWeight = FontWeight.Medium,
+                                platformStyle = PlatformTextStyle(includeFontPadding = false),
+                            )
+                        }
+                    }
                     val focalKey = linkSourceKey ?: draft?.consumerKey
                     val focalNodeObj = focalKey?.let { graph.byKey[it] }
                     val focalReverseAnchor = when {
@@ -732,7 +789,7 @@ fun TopologyOverlayScreen(
                                             }
                                         }
                                     }
-                                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                                    .padding(horizontal = 10.dp, vertical = 7.dp),
                                 verticalArrangement = Arrangement.Center,
                             ) {
                                 Row(
@@ -759,8 +816,7 @@ fun TopologyOverlayScreen(
                                     Text(
                                         text = node.label,
                                         color = c.foreground,
-                                        fontSize = if (isHub) 12.5.sp else 12.sp,
-                                        fontWeight = FontWeight.SemiBold,
+                                        style = if (isHub) hubTitleStyle else nodeTitleStyle,
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis,
                                         modifier = Modifier.weight(1f),
@@ -769,12 +825,11 @@ fun TopologyOverlayScreen(
                                         Text(
                                             text = roleLabel,
                                             color = roleColor,
-                                            fontSize = 9.sp,
-                                            fontWeight = FontWeight.SemiBold,
+                                            style = nodeBadgeStyle,
                                             modifier = Modifier
                                                 .clip(CircleShape)
                                                 .background(roleColor.copy(alpha = 0.18f))
-                                                .padding(horizontal = 5.dp, vertical = 1.dp),
+                                                .padding(horizontal = 5.dp, vertical = 1.5.dp),
                                         )
                                     } else {
                                         Box(
@@ -791,12 +846,11 @@ fun TopologyOverlayScreen(
                                         )
                                     }
                                 }
-                                Spacer(Modifier.height(2.dp))
+                                Spacer(Modifier.height(3.dp))
                                 Text(
                                     text = node.subtitle,
                                     color = c.dim,
-                                    fontSize = 10.sp,
-                                    fontFamily = FontFamily.Monospace,
+                                    style = nodeSubStyle,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
                                 )
@@ -814,14 +868,12 @@ fun TopologyOverlayScreen(
                                             .clip(CircleShape)
                                             .background(c.popover)
                                             .border(0.7.dp, c.accent.copy(alpha = 0.55f), CircleShape)
-                                            .padding(horizontal = 6.dp, vertical = 1.dp),
+                                            .padding(horizontal = 6.dp, vertical = 2.dp),
                                     ) {
                                         Text(
                                             text = e.alias,
                                             color = c.accent,
-                                            fontSize = 9.5.sp,
-                                            fontFamily = FontFamily.Monospace,
-                                            fontWeight = FontWeight.Medium,
+                                            style = focalAliasStyle,
                                             maxLines = 1,
                                         )
                                     }
@@ -880,6 +932,52 @@ fun TopologyOverlayScreen(
                                     selectedExtId = if (selectedExtId == ext.extId) null else ext.extId
                                 },
                             )
+                        }
+                    }
+
+                    // Floating Smoked-Glass Status Notice Pill (full untruncated message, matching Anytime)
+                    androidx.compose.animation.AnimatedVisibility(
+                        visible = statusNotice != null,
+                        enter = fadeIn() + slideInVertically { -it / 2 },
+                        exit = fadeOut() + slideOutVertically { -it / 2 },
+                        modifier = Modifier
+                            .align(Alignment.TopCenter)
+                            .padding(horizontal = 14.dp, vertical = 12.dp),
+                    ) {
+                        statusNotice?.let { noticeText ->
+                            Row(
+                                modifier = Modifier
+                                    .shadow(6.dp, RoundedCornerShape(14.dp))
+                                    .clip(RoundedCornerShape(14.dp))
+                                    .background(c.popover.copy(alpha = 0.94f))
+                                    .border(0.7.dp, c.done.copy(alpha = 0.42f), RoundedCornerShape(14.dp))
+                                    .clickable { statusNotice = null }
+                                    .padding(horizontal = 12.dp, vertical = 7.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(6.dp)
+                                        .clip(CircleShape)
+                                        .background(c.done),
+                                )
+                                Text(
+                                    text = noticeText,
+                                    color = c.foreground,
+                                    fontSize = 11.5.sp,
+                                    lineHeight = 16.sp,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f, fill = false),
+                                )
+                                Icon(
+                                    Icons.Rounded.Close,
+                                    contentDescription = "关闭提示",
+                                    tint = c.dim,
+                                    modifier = Modifier.size(14.dp),
+                                )
+                            }
                         }
                     }
 
@@ -1170,6 +1268,18 @@ private fun TopoArcPill(
     onClick: () -> Unit,
 ) {
     val c = LocalAnywhereColors.current
+    val density = LocalDensity.current
+    val pillStyle = remember(density) {
+        with(density) {
+            TextStyle(
+                fontSize = 10.dp.toSp(),
+                lineHeight = 13.dp.toSp(),
+                fontFamily = FontFamily.Monospace,
+                fontWeight = FontWeight.Medium,
+                platformStyle = PlatformTextStyle(includeFontPadding = false),
+            )
+        }
+    }
     val text = if (remSec != null) "hc: $alias · ${formatCountdown(remSec)}" else "hc: $alias"
     // Outer transparent 40dp-tall touch pad centered pixel-accurately on (midX, midY) for effortless 1-hand mobile taps!
     Box(
@@ -1212,9 +1322,7 @@ private fun TopoArcPill(
             Text(
                 text = text,
                 color = c.foreground,
-                fontSize = 10.sp,
-                fontFamily = FontFamily.Monospace,
-                fontWeight = FontWeight.Medium,
+                style = pillStyle,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
