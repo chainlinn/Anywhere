@@ -123,6 +123,7 @@ fun TopologyOverlayScreen(
     initialSelectedNodeKey: String? = null,
     onDismiss: () -> Unit,
     onRefreshHost: (hostId: String, forceNeighbors: Boolean) -> Unit,
+    onRediscoverDownstream: (hostId: String, onDone: (String) -> Unit) -> Unit = { _, _ -> },
     onConnectPeer: (hostId: String, request: ConnectPeerRequest, onResult: (ok: Boolean, linkId: String?, msg: String) -> Unit) -> Unit,
     onDisconnectPeer: (hostId: String, linkId: String, onDone: (String) -> Unit) -> Unit,
     onDisconnectAllPeers: (hostId: String, onDone: (String) -> Unit) -> Unit,
@@ -1002,26 +1003,75 @@ fun TopologyOverlayScreen(
                         }
                     }
 
-                    Box(
+                    Row(
                         modifier = Modifier
                             .align(Alignment.BottomEnd)
-                            .padding(end = 14.dp, bottom = 14.dp)
-                            .size(36.dp)
-                            .clip(CircleShape)
-                            .background(c.popover.copy(alpha = 0.92f))
-                            .border(0.7.dp, c.border, CircleShape)
-                            .clickable {
-                                userInteractedCamera = false
-                                fitCamera()
-                            },
-                        contentAlignment = Alignment.Center,
+                            .padding(end = 14.dp, bottom = 14.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Icon(
-                            Icons.Rounded.CenterFocusStrong,
-                            contentDescription = "居中适配",
-                            tint = c.muted,
-                            modifier = Modifier.size(17.dp),
-                        )
+                        if (draft == null && selectedLink == null && selectedExt == null &&
+                            activeHost.phase == HostConnectionPhase.CONNECTED
+                        ) {
+                            val rediscovering = activeHost.config.id in state.rediscoveringHostIds
+                            Row(
+                                modifier = Modifier
+                                    .height(36.dp)
+                                    .clip(CircleShape)
+                                    .background(c.popover.copy(alpha = 0.92f))
+                                    .border(0.7.dp, if (rediscovering) c.accent.copy(alpha = 0.55f) else c.border, CircleShape)
+                                    .clickable(enabled = !rediscovering) {
+                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        onRediscoverDownstream(activeHost.config.id) { msg ->
+                                            statusNotice = msg
+                                        }
+                                    }
+                                    .padding(horizontal = 11.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                            ) {
+                                if (rediscovering) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(12.dp),
+                                        strokeWidth = 1.6.dp,
+                                        color = c.accent,
+                                    )
+                                } else {
+                                    Icon(
+                                        painter = painterResource(R.drawable.ic_relay),
+                                        contentDescription = null,
+                                        tint = c.muted,
+                                        modifier = Modifier.size(13.5.dp),
+                                    )
+                                }
+                                Text(
+                                    text = if (rediscovering) "重发现中" else "重发现",
+                                    color = if (rediscovering) c.accent else c.muted,
+                                    fontSize = 11.5.sp,
+                                    fontWeight = FontWeight.Medium,
+                                )
+                            }
+                        }
+
+                        Box(
+                            modifier = Modifier
+                                .size(36.dp)
+                                .clip(CircleShape)
+                                .background(c.popover.copy(alpha = 0.92f))
+                                .border(0.7.dp, c.border, CircleShape)
+                                .clickable {
+                                    userInteractedCamera = false
+                                    fitCamera()
+                                },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(
+                                Icons.Rounded.CenterFocusStrong,
+                                contentDescription = "居中适配",
+                                tint = c.muted,
+                                modifier = Modifier.size(17.dp),
+                            )
+                        }
                     }
                 }
             }

@@ -270,6 +270,7 @@ fun SpacesScreen(
     onToggleMachineExpanded: (nodeId: String) -> Unit,
     onToggleSpaceExpanded: (spaceId: String, currentlyExpanded: Boolean) -> Unit,
     onProbeMachineRtt: (hostId: String, machineName: String?) -> Unit,
+    onRediscoverDownstream: (hostId: String?) -> Unit = {},
     onOpenTopology: (hostId: String?, preselectNodeKey: String?) -> Unit = { _, _ -> },
     onToggleTheme: () -> Unit,
     onOpenDeviceKey: () -> Unit,
@@ -936,6 +937,47 @@ fun SpacesScreen(
                 }
                 if (node.machineName == null) {
                     HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp), thickness = 0.6.dp, color = c.border)
+                    if (node.isOnline) {
+                        val isRediscovering = node.hostId in state.rediscoveringHostIds
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(10.dp))
+                                .clickable(enabled = !isRediscovering) {
+                                    actionTargetNode = null
+                                    onRediscoverDownstream(node.hostId)
+                                }
+                                .padding(horizontal = 8.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            Icon(
+                                painter = painterResource(R.drawable.ic_relay),
+                                contentDescription = null,
+                                tint = c.accent,
+                                modifier = Modifier.size(18.dp),
+                            )
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = if (isRediscovering) "正在重发现下游服务器…" else "重新发现下游服务器",
+                                    color = c.foreground,
+                                    fontSize = 14.sp,
+                                )
+                                Text(
+                                    text = "清空此 0 级机旧借道并重新扫描一级节点",
+                                    color = c.dim,
+                                    fontSize = 11.sp,
+                                )
+                            }
+                            if (isRediscovering) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(14.dp),
+                                    strokeWidth = 1.6.dp,
+                                    color = c.accent,
+                                )
+                            }
+                        }
+                    }
                     SheetActionRow(Icons.Rounded.Refresh, "重新建立 SSH 连接", c.foreground) {
                         actionTargetNode = null
                         onReconnectHost(node.hostId)
@@ -1303,6 +1345,53 @@ fun SpacesScreen(
                             color = c.dim,
                             fontSize = 12.sp,
                             fontFamily = FontFamily.Monospace,
+                        )
+                    }
+                }
+
+                val targetRediscoverHostId = activeHubNode?.hostId
+                val isRediscoveringAny = if (targetRediscoverHostId != null) {
+                    targetRediscoverHostId in state.rediscoveringHostIds
+                } else {
+                    state.rediscoveringHostIds.isNotEmpty()
+                }
+                val rediscoverScopeLabel = if (targetRediscoverHostId != null) {
+                    state.hosts.find { it.config.id == targetRediscoverHostId }?.config?.displayTitle ?: "当前入口"
+                } else {
+                    "${state.onlineHostCount} 台入口"
+                }
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .clickable(enabled = !isRediscoveringAny) {
+                            settingsSheetOpen = false
+                            onRediscoverDownstream(targetRediscoverHostId)
+                        }
+                        .padding(horizontal = 8.dp, vertical = 11.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    Icon(
+                        painter = painterResource(R.drawable.ic_relay),
+                        contentDescription = null,
+                        tint = c.muted,
+                        modifier = Modifier.size(19.dp),
+                    )
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("重新发现下游服务器", color = c.foreground, fontSize = 14.sp)
+                        Text("清空 0 级机旧借道并重扫下游", color = c.dim, fontSize = 11.sp)
+                    }
+                    if (isRediscoveringAny) {
+                        CircularProgressIndicator(modifier = Modifier.size(12.dp), strokeWidth = 1.5.dp, color = c.accent)
+                    } else {
+                        Text(
+                            text = rediscoverScopeLabel,
+                            color = c.dim,
+                            fontSize = 12.sp,
+                            fontFamily = FontFamily.Monospace,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
                         )
                     }
                 }

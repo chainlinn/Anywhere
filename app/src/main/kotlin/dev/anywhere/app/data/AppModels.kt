@@ -113,6 +113,7 @@ data class AnywhereUiState(
     val expandedMachineIds: Set<String> = emptySet(),
     val expandedSpaceIds: Set<String> = emptySet(),
     val probingRttKeys: Set<String> = emptySet(),
+    val rediscoveringHostIds: Set<String> = emptySet(),
     val peerCapabilityByHost: Map<String, PeerHubCapability> = emptyMap(),
     val peerLinksByHost: Map<String, List<NativePeerLink>> = emptyMap(),
     val neighborsByHost: Map<String, Map<String, RemoteNeighborSnapshot>> = emptyMap(),

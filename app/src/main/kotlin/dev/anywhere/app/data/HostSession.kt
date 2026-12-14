@@ -181,10 +181,22 @@ class HostSession(
         return ms
     }
 
-    suspend fun refreshMachinesNow(): List<MachineInfo>? {
+    suspend fun refreshMachinesNow(refreshDocs: Boolean = false): List<MachineInfo>? {
         val client = currentClient() ?: return null
         val fresh = runCatching { client.listMachines() }.getOrNull() ?: return null
-        _snapshot.update { it.copy(machines = fresh) }
+        val updatedDocs = if (refreshDocs) {
+            fetchAllDocs(client, fresh.filter { it.isConnected }.map { it.name })
+        } else {
+            null
+        }
+        val liveNames = fresh.map { it.name }.toSet()
+        _snapshot.update { s ->
+            s.copy(
+                machines = fresh,
+                docsByMachine = updatedDocs ?: s.docsByMachine,
+                machineRtts = s.machineRtts.filterKeys { it in liveNames },
+            )
+        }
         return fresh
     }
 
@@ -369,10 +381,31 @@ class HostSession(
                                     val prevConnected = _snapshot.value.machines.filter { it.isConnected }.map { it.name }.toSet()
                                     val freshMachines = runCatching { client.listMachines() }.getOrNull()
                                     if (freshMachines != null && epochCounter.get() == myEpoch) {
-                                        _snapshot.update { s -> s.copy(machines = freshMachines) }
+                                        val liveNames = freshMachines.map { it.name }.toSet()
                                         val nowConnected = freshMachines.filter { it.isConnected }.map { it.name }.toSet()
-                                        if ((nowConnected - prevConnected).isNotEmpty()) {
-                                            onMachinesReady(cfg.id, cfg.displayTitle, client.hello.coreName, client, freshMachines)
+                                        val newlyConnected = nowConnected - prevConnected
+                                        val updatedDocs = if (newlyConnected.isNotEmpty()) {
+                                            _snapshot.value.docsByMachine.toMutableMap().apply {
+                                                for (mName in newlyConnected) {
+                                                    runCatching { client.getHerdrLayoutDoc(mName) }.getOrNull()?.let { doc ->
+                                                        this[mName] = doc
+                                                    }
+                                                }
+                                            }
+                                        } else {
+                                            null
+                                        }
+                                        if (epochCounter.get() == myEpoch) {
+                                            _snapshot.update { s ->
+                                                s.copy(
+                                                    machines = freshMachines,
+                                                    docsByMachine = updatedDocs ?: s.docsByMachine,
+                                                    machineRtts = s.machineRtts.filterKeys { it in liveNames },
+                                                )
+                                            }
+                                            if (newlyConnected.isNotEmpty()) {
+                                                onMachinesReady(cfg.id, cfg.displayTitle, client.hello.coreName, client, freshMachines)
+                                            }
                                         }
                                     }
                                 }

@@ -38,6 +38,7 @@ data class RemoteNeighborEntry(
     val coreId: String?,
     val host: String,
     val sanitizedTarget: String,
+    val session: String? = null,
     val via: Boolean,
     val temporary: Boolean,
     val remoteState: String,
@@ -120,6 +121,11 @@ data class ScopeCardPresentation(
 
 object PeerSignatureParser {
     private val HC_NAME_RE = Regex("^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$")
+    private val LOWER_HC_NAME_RE = Regex("^[a-z0-9][a-z0-9._-]{0,31}$")
+    private val SSH_TARGET_RE = Regex("""^(ssh://)?([A-Za-z0-9._-]+@)?(\[[0-9A-Fa-f:]+\]|[A-Za-z0-9._-]+)(:[0-9]{1,5})?$""")
+    private val PORT_SUFFIX_RE = Regex("""(?:\]|:)([0-9]{1,5})$""")
+    private val BARE_IPV6_RE = Regex("""^[0-9A-Fa-f:]+$""")
+
     private val ANYWHERE_ID_RE = Regex("""\bANYWHERE_PEER_ID=([A-Za-z0-9._-]{2,64})\b""")
     private val ANYWHERE_HUB_RE = Regex("""\bANYWHERE_PEER_HUB=([A-Za-z0-9._-]{1,64})\b""")
     private val ANYWHERE_VIA_RE = Regex("""\bANYWHERE_PEER_VIA=([A-Za-z0-9._-]{1,64})\b""")
@@ -130,6 +136,11 @@ object PeerSignatureParser {
     private val ANYTIME_VIA_RE = Regex("""\bANYTIME_PEER_VIA=([A-Za-z0-9._-]{1,64})\b""")
     private val ANYTIME_EXP_RE = Regex("""\bANYTIME_PEER_EXP=([0-9]{1,12})\b""")
 
+    private val ANYWHERE_RELAY_JUMP_RE = Regex("""\bANYWHERE_RELAY_JUMP=([A-Za-z0-9._-]{1,64})\b""")
+    private val ANYWHERE_RELAY_DEST_RE = Regex("""\bANYWHERE_RELAY_DEST=([A-Za-z0-9._:@/\[\]-]{1,180})\b""")
+    private val ANYTIME_VIA_CMD_RE = Regex("""^(?:(?:~/\.local/bin/|/[^\s]+/)?anytime-via)\s+([A-Za-z0-9._-]+)\s+([A-Za-z0-9._:@/\[\]-]+)$""")
+    private val RELAY_SSH_QUOTED_RE = Regex("""^'([^']*relay-ssh\.sh)'\s+'([^']+)'\s+'([^']+)'$""")
+
     private val QUOTED_ARG_RE = Regex("""'([^']+)'""")
     private val SSH_JUMP_FLAG_RE = Regex("""(?:^|\s)-J\s+([^\s'"]+)""")
     private val SSH_PROXY_JUMP_RE = Regex("""ProxyJump=([^\s'"]+)""", RegexOption.IGNORE_CASE)
@@ -137,6 +148,51 @@ object PeerSignatureParser {
     private val B64_TOKEN_RE = Regex("""\b([A-Za-z0-9_-]{36,})\b""")
 
     fun isValidHcName(name: String?): Boolean = !name.isNullOrBlank() && HC_NAME_RE.matches(name.trim())
+
+    fun isValidSession(session: String?): Boolean = session.isNullOrBlank() || isValidHcName(session)
+
+    fun isValidSshTarget(raw: String?): Boolean {
+        val s = raw?.trim().orEmpty()
+        if (s.isEmpty() || s.length > 180 || s.startsWith("-")) return false
+        if (!SSH_TARGET_RE.matches(s)) return false
+        if (s.startsWith("ssh://")) {
+            val rest = s.removePrefix("ssh://")
+            if (rest.isEmpty() || rest.startsWith("-") || rest.contains('/')) return false
+        } else if (s.contains('/')) {
+            return false
+        }
+        val portMatch = PORT_SUFFIX_RE.find(s)
+        if (portMatch != null && !BARE_IPV6_RE.matches(s.replace(Regex("^[^@]+@"), ""))) {
+            val port = portMatch.groupValues[1].toIntOrNull() ?: return false
+            if (port !in 1..65535) return false
+        }
+        return true
+    }
+
+    fun normalizeAliasSegment(raw: String?): String =
+        raw.orEmpty()
+            .lowercase()
+            .replace(Regex("[^a-z0-9_.-]+"), "-")
+            .replace(Regex("^[^a-z0-9]+"), "")
+            .replace(Regex("-+"), "-")
+            .replace(Regex("[-_.]+$"), "")
+
+    fun pickLocalRelayAlias(remoteName: String, parentName: String, usedNames: Set<String>): String? {
+        val direct = normalizeAliasSegment(remoteName).take(32)
+        if (direct.isNotEmpty() && LOWER_HC_NAME_RE.matches(direct) && direct !in usedNames) return direct
+
+        val pSeg = normalizeAliasSegment(parentName).take(12).ifEmpty { "via" }
+        val rSeg = direct.ifEmpty { "node" }
+        val combined = normalizeAliasSegment("$pSeg-$rSeg").take(32)
+        if (combined.isNotEmpty() && LOWER_HC_NAME_RE.matches(combined) && combined !in usedNames) return combined
+
+        for (i in 2..99) {
+            val suffix = "-$i"
+            val candidate = combined.take(32 - suffix.length) + suffix
+            if (LOWER_HC_NAME_RE.matches(candidate) && candidate !in usedNames) return candidate
+        }
+        return null
+    }
 
     fun shellSingleQuote(value: String): String = "'" + value.replace("'", "'\"'\"'") + "'"
 
@@ -206,11 +262,19 @@ object PeerSignatureParser {
                 peerSig = sig,
             )
         }
-        if (raw.startsWith("anytime-via ")) {
-            val parts = raw.split(Regex("\\s+")).filter { it.isNotBlank() }
-            if (parts.size >= 3) {
-                return ParsedRelayRoute(jumpHint = parts[1], destination = parts[2], isRelayed = true)
+        if (raw.contains("ANYWHERE_RELAY_JUMP=")) {
+            val jump = ANYWHERE_RELAY_JUMP_RE.find(raw)?.groupValues?.get(1)
+            val dest = ANYWHERE_RELAY_DEST_RE.find(raw)?.groupValues?.get(1)
+            if (!jump.isNullOrBlank() && !dest.isNullOrBlank()) {
+                return ParsedRelayRoute(jumpHint = jump, destination = dest, isRelayed = true)
             }
+        }
+        ANYTIME_VIA_CMD_RE.matchEntire(raw)?.let { mVia ->
+            return ParsedRelayRoute(
+                jumpHint = mVia.groupValues[1],
+                destination = mVia.groupValues[2],
+                isRelayed = true,
+            )
         }
         if (raw.contains("relay-ssh.sh")) {
             val quoted = QUOTED_ARG_RE.findAll(raw).map { it.groupValues[1] }.toList()
@@ -237,6 +301,36 @@ object PeerSignatureParser {
     fun isInboundReverseMachine(m: MachineInfo): Boolean {
         if (!m.via) return false
         return m.temporary || parsePeerSignature(m.target) != null
+    }
+
+    /**
+     * True ONLY when [target] is a managed bridged/relayed downstream command (`anytime-via`,
+     * `relay-ssh.sh`, or zero-file `ANYWHERE_RELAY_JUMP=...`). Never matches direct SSH targets,
+     * inbound reverse peers, or arbitrary user-defined `--via` scripts.
+     */
+    fun isManagedBridgedTarget(target: String?): Boolean {
+        val raw = target?.trim().orEmpty()
+        if (raw.isEmpty() || parsePeerSignature(raw) != null) return false
+        if (ANYTIME_VIA_CMD_RE.matches(raw)) return true
+        if (RELAY_SSH_QUOTED_RE.matches(raw)) return true
+        if (raw.contains("relay-ssh.sh")) {
+            val quoted = QUOTED_ARG_RE.findAll(raw).map { it.groupValues[1] }.toList()
+            if (quoted.size >= 3 && quoted[0].endsWith("relay-ssh.sh")) return true
+        }
+        if (ANYWHERE_RELAY_JUMP_RE.containsMatchIn(raw) && ANYWHERE_RELAY_DEST_RE.containsMatchIn(raw)) {
+            return true
+        }
+        return false
+    }
+
+    /**
+     * True ONLY for managed 2-hop bridged/relayed downstream machines on the 0-level entry host
+     * that are safe to clear and rediscover. Strictly excludes 1-hop direct machines (`!via`),
+     * temporary entries, inbound reverse HC mounts, and custom manual `--via` tunnels.
+     */
+    fun isManagedBridgedMachine(m: MachineInfo): Boolean {
+        if (m.name.isBlank() || !m.via || m.temporary || isInboundReverseMachine(m)) return false
+        return isManagedBridgedTarget(m.target)
     }
 
     /** True when an inbound reverse machine on the entry hub is live and not TTL-expired. */

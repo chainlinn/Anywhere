@@ -84,6 +84,7 @@ class AnywhereRepository(private val appContext: Context) {
     private val cardSummaryGate = Semaphore(2)
     private val neighborProbeGate = Semaphore(3)
     private val inFlightTopologyRefreshHosts = ConcurrentHashMap.newKeySet<String>()
+    private val inFlightRediscoverHosts = ConcurrentHashMap.newKeySet<String>()
     private val persistMutex = Mutex()
 
     // Local-only timeline session pins & persistent AI session brief cache
@@ -1894,6 +1895,204 @@ class AnywhereRepository(private val appContext: Context) {
 
     // ---- Pure-Native Reverse HC Peer Engine & 1st-Hop Neighbor Probing ----
 
+    private data class HostRediscoverResult(
+        val hostLabel: String,
+        val removedCount: Int = 0,
+        val addedCount: Int = 0,
+        val failedCount: Int = 0,
+        val probedParents: Int = 0,
+        val error: String? = null,
+    )
+
+    /**
+     * Clears all managed bridged/relayed downstream machines on the directly connected 0-level entry host(s)
+     * (strictly preserving 1-hop direct SSH machines & inbound reverse HC mounts), then probes every online
+     * 1-hop direct jump host once and re-bridges all valid downstream servers.
+     */
+    fun rediscoverDownstream(
+        hostId: String? = null,
+        onDone: ((String) -> Unit)? = null,
+    ) {
+        val requestedIds = if (hostId != null) {
+            listOf(hostId)
+        } else {
+            sessions.entries
+                .filter { it.value.currentClient() != null }
+                .map { it.key }
+        }
+        if (requestedIds.isEmpty()) {
+            val msg = "暂无在线入口主机，无法重发现下游服务器"
+            flashToast(msg)
+            onDone?.invoke(msg)
+            return
+        }
+        val toRun = requestedIds.filter { inFlightRediscoverHosts.add(it) }
+        if (toRun.isEmpty()) {
+            val msg = "正在重新发现下游服务器，请稍候…"
+            flashToast(msg)
+            onDone?.invoke(msg)
+            return
+        }
+
+        _state.update { s -> s.copy(rediscoveringHostIds = s.rediscoveringHostIds + toRun) }
+        flashToast("正在清空旧借道并重新发现下游服务器…")
+
+        scope.launch(Dispatchers.IO) {
+            try {
+                val results = coroutineScope {
+                    toRun.map { hid -> async { rediscoverSingleHostDownstream(hid) } }.awaitAll()
+                }
+                val summary = formatRediscoverSummary(results)
+                flashToast(summary)
+                onDone?.invoke(summary)
+            } finally {
+                for (hid in toRun) inFlightRediscoverHosts.remove(hid)
+                _state.update { s -> s.copy(rediscoveringHostIds = s.rediscoveringHostIds - toRun.toSet()) }
+            }
+        }
+    }
+
+    private suspend fun rediscoverSingleHostDownstream(hostId: String): HostRediscoverResult {
+        val session = sessions[hostId] ?: return HostRediscoverResult(hostLabel = hostId, error = "节点不存在")
+        val snap = session.snapshot.value
+        val hostLabel = snap.config.displayTitle
+        val client = session.currentClient()
+            ?: return HostRediscoverResult(hostLabel = hostLabel, error = "入口主机当前离线")
+
+        // Phase 1: Clear ONLY managed bridged/relayed downstream machines on the 0-level entry host
+        val initialMachines = runCatching { client.listMachines() }
+            .getOrElse { return HostRediscoverResult(hostLabel = hostLabel, error = "读取主机列表失败") }
+        val managedOld = initialMachines.filter { PeerSignatureParser.isManagedBridgedMachine(it) }
+        var removedCount = 0
+        for (old in managedOld) {
+            if (peerEngine.removeLocalMachine(client, old.name).isSuccess) {
+                removedCount++
+            }
+        }
+
+        // Refresh clean baseline after cleanup so UI & deduplication sets are 100% consistent
+        val baselineMachines = session.refreshMachinesNow(refreshDocs = false)
+            ?: runCatching { client.listMachines() }.getOrDefault(emptyList())
+        val entryCoreId = snap.coreId.takeIf { it.isNotBlank() }
+            ?: client.hello.coreId.takeIf { it.isNotBlank() }
+
+        // Phase 2: Probe every online 1-hop direct jump host in parallel & re-bridge valid downstream servers
+        val directParents = baselineMachines.filter { m ->
+            m.name.isNotBlank() &&
+                !m.via &&
+                !m.temporary &&
+                !PeerSignatureParser.isInboundReverseMachine(m) &&
+                m.isConnected &&
+                PeerSignatureParser.isValidSshTarget(m.target) &&
+                PeerSignatureParser.isValidSession(m.session)
+        }
+        val adapter = peerEngine.detectRelayAdapter(client)
+        val probedParents = if (directParents.isEmpty()) {
+            emptyList()
+        } else {
+            coroutineScope {
+                directParents.map { parent ->
+                    async {
+                        neighborProbeGate.withPermit {
+                            parent to peerEngine.probeMachineNeighbors(client, parent.name, parent.session)
+                        }
+                    }
+                }.awaitAll()
+            }
+        }
+
+        val usedNames = baselineMachines.map { it.name }.filter { it.isNotBlank() }.toMutableSet()
+        val knownCoreIds = baselineMachines
+            .filter { !it.temporary && !PeerSignatureParser.isInboundReverseMachine(it) && it.id.isNotBlank() }
+            .map { it.id }
+            .toMutableSet()
+        if (entryCoreId != null) knownCoreIds.add(entryCoreId)
+
+        var addedCount = 0
+        var failedCount = 0
+        for ((parent, parentSnap) in probedParents) {
+            if (parentSnap.error != null) continue
+            if (parent.id.isNotBlank() && !parentSnap.coreId.isNullOrBlank() && parentSnap.coreId != parent.id) {
+                continue
+            }
+            for (nb in parentSnap.neighbors) {
+                if (nb.via || nb.temporary || nb.isReversePeer) continue
+                val cid = nb.coreId?.takeIf { it.isNotBlank() } ?: continue
+                if (cid in knownCoreIds) continue
+                if (nb.remoteState != "connected") continue
+                if (!PeerSignatureParser.isValidSshTarget(nb.sanitizedTarget)) continue
+                if (!PeerSignatureParser.isValidSession(nb.session)) continue
+
+                val viaCmd = NativePeerEngine.buildRelayViaCommand(
+                    adapter = adapter,
+                    parentName = parent.name,
+                    parentTarget = parent.target,
+                    destTarget = nb.sanitizedTarget,
+                ) ?: continue
+                val localName = PeerSignatureParser.pickLocalRelayAlias(
+                    remoteName = nb.remoteName,
+                    parentName = parent.name,
+                    usedNames = usedNames,
+                ) ?: continue
+
+                val addRes = peerEngine.addBridgedMachine(
+                    client = client,
+                    localName = localName,
+                    viaCmd = viaCmd,
+                    session = nb.session,
+                    expectedCoreId = cid,
+                )
+                if (addRes.isSuccess) {
+                    addedCount++
+                    usedNames.add(localName)
+                    knownCoreIds.add(cid)
+                } else {
+                    failedCount++
+                }
+            }
+        }
+
+        // Phase 3: Atomically sync machines + layout docs + topology neighbors
+        session.refreshMachinesNow(refreshDocs = true)
+        if (probedParents.isNotEmpty()) {
+            _state.update { s ->
+                val merged = LinkedHashMap<String, RemoteNeighborSnapshot>(s.neighborsByHost[hostId].orEmpty())
+                for ((parent, parentSnap) in probedParents) {
+                    merged[parent.name] = parentSnap
+                }
+                s.copy(neighborsByHost = s.neighborsByHost + (hostId to merged))
+            }
+        }
+        refreshTopologyHost(hostId, forceNeighbors = true)
+
+        return HostRediscoverResult(
+            hostLabel = hostLabel,
+            removedCount = removedCount,
+            addedCount = addedCount,
+            failedCount = failedCount,
+            probedParents = directParents.size,
+        )
+    }
+
+    private fun formatRediscoverSummary(results: List<HostRediscoverResult>): String {
+        val errors = results.filter { it.error != null }
+        if (errors.size == results.size) {
+            return "重发现失败：${errors.first().error}"
+        }
+        val removed = results.sumOf { it.removedCount }
+        val added = results.sumOf { it.addedCount }
+        val failed = results.sumOf { it.failedCount }
+        val probed = results.sumOf { it.probedParents }
+        return when {
+            removed == 0 && added == 0 && failed == 0 ->
+                if (probed > 0) "重发现完成：已扫描 $probed 台一级节点，暂无可接入下游" else "当前 0 级入口暂无在线一级节点"
+            failed > 0 ->
+                "重发现完成：清空 $removed 台，接入 $added 台，失败 $failed 台"
+            else ->
+                "重发现完成：清空 $removed 台，接入 $added 台下游节点"
+        }
+    }
+
     fun refreshTopologyHost(hostId: String, forceNeighbors: Boolean = false) {
         val session = sessions[hostId] ?: return
         val client = session.currentClient() ?: return
@@ -1939,7 +2138,7 @@ class AnywhereRepository(private val appContext: Context) {
                     toProbe.map { m ->
                         async {
                             neighborProbeGate.withPermit {
-                                peerEngine.probeMachineNeighbors(client, m.name)
+                                peerEngine.probeMachineNeighbors(client, m.name, m.session)
                             }
                         }
                     }.awaitAll()
