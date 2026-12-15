@@ -7,6 +7,10 @@ import android.graphics.Paint
 import android.graphics.Rect
 import android.graphics.RectF
 import android.graphics.Typeface
+import android.net.Uri
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.Spring
@@ -58,6 +62,7 @@ import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DeleteForever
 import androidx.compose.material.icons.rounded.History
+import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.Keyboard
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.KeyboardArrowUp
@@ -71,6 +76,7 @@ import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -187,6 +193,8 @@ fun TerminalScreen(
     onBack: () -> Unit,
     onSendText: (String, Boolean) -> Unit,
     onSendSpecialKey: (SpecialKey) -> Unit,
+    onSendImages: (List<Uri>) -> Unit = {},
+    onCancelImageUpload: () -> Unit = {},
     onSendMouseWheel: (up: Boolean, col: Int, row: Int) -> Unit,
     onResize: (Int, Int) -> Unit,
     onSetFitMode: (Boolean, Int, Int) -> Unit,
@@ -243,6 +251,14 @@ fun TerminalScreen(
     val scrollFromBottomPx = remember(terminal.globalKey) { Animatable(0f) }
     val wideScale = remember(terminal.globalKey) { Animatable(1f) }
     val indicatorAlpha = remember(terminal.globalKey) { Animatable(0f) }
+    val photoPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickMultipleVisualMedia(maxItems = 4),
+    ) { uris ->
+        if (uris.isNotEmpty()) {
+            scope.launch { scrollFromBottomPx.snapTo(0f) }
+            onSendImages(uris)
+        }
+    }
     var lastTapMs by remember { mutableLongStateOf(0L) }
     var lastTapX by remember { mutableFloatStateOf(0f) }
     var fadeIndicatorJob by remember { mutableStateOf<Job?>(null) }
@@ -1313,7 +1329,91 @@ fun TerminalScreen(
             ) {
                 HorizontalDivider(thickness = 0.6.dp, color = c.border)
 
-                // Minimalist 4-control everyday bar: Esc | [Tab · ⇧Tab] | ^C  <-->  Tap-to-Open 4-Way D-Pad
+                // Compact live image upload progress strip with instant cancel
+                val upload = terminal.imageUpload
+                androidx.compose.animation.AnimatedVisibility(visible = upload != null) {
+                    upload?.let { u ->
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(c.surface.copy(alpha = 0.72f))
+                                .padding(horizontal = 12.dp, vertical = 7.dp),
+                            verticalArrangement = Arrangement.spacedBy(5.dp),
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Image,
+                                    contentDescription = null,
+                                    tint = c.accent,
+                                    modifier = Modifier.size(15.dp),
+                                )
+                                Text(
+                                    text = buildString {
+                                        append(u.stageLabel)
+                                        if (u.fileName.isNotBlank()) {
+                                            append(" ")
+                                            append(u.fileName)
+                                        }
+                                        if (u.sizeBytes > 0L) {
+                                            append(" (")
+                                            append(TerminalImageSender.formatCompactBytes(u.sizeBytes))
+                                            append(")")
+                                        }
+                                    },
+                                    color = c.foreground,
+                                    fontSize = 11.5.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                if (u.progress != null) {
+                                    Text(
+                                        text = "${(u.progress * 100f).roundToInt()}%",
+                                        color = c.accent,
+                                        fontSize = 11.sp,
+                                        fontFamily = FontFamily.Monospace,
+                                    )
+                                }
+                                Text(
+                                    text = "取消",
+                                    color = c.blocked,
+                                    fontSize = 11.5.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(6.dp))
+                                        .clickable { onCancelImageUpload() }
+                                        .padding(horizontal = 6.dp, vertical = 2.dp),
+                                )
+                            }
+                            if (u.progress != null) {
+                                LinearProgressIndicator(
+                                    progress = { u.progress.coerceIn(0f, 1f) },
+                                    color = c.accent,
+                                    trackColor = c.border,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(2.5.dp)
+                                        .clip(CircleShape),
+                                )
+                            } else {
+                                LinearProgressIndicator(
+                                    color = c.accent,
+                                    trackColor = c.border,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(2.5.dp)
+                                        .clip(CircleShape),
+                                )
+                            }
+                        }
+                    }
+                }
+
+                // Minimalist everyday bar: Esc | [Tab · ⇧Tab] | ^C | 图片  <-->  Tap-to-Open 4-Way D-Pad
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -1327,6 +1427,53 @@ fun TerminalScreen(
                         onShiftTab = { fireSpecial(SpecialKey.SHIFT_TAB) },
                     )
                     ExtraKeyCap("^C", danger = true) { fireSpecial(SpecialKey.CTRL_C) }
+                    val canPickImage = terminal.isConnected && terminal.imageUpload == null
+                    Row(
+                        modifier = Modifier
+                            .height(31.dp)
+                            .clip(RoundedCornerShape(9.dp))
+                            .background(if (terminal.imageUpload != null) c.accent.copy(alpha = 0.14f) else c.surface)
+                            .border(
+                                0.7.dp,
+                                if (terminal.imageUpload != null) c.accent.copy(alpha = 0.45f) else c.border,
+                                RoundedCornerShape(9.dp),
+                            )
+                            .clickable(enabled = canPickImage) {
+                                if (dpadOpen) dpadOpen = false
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                photoPickerLauncher.launch(
+                                    PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly),
+                                )
+                            }
+                            .padding(horizontal = 9.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        if (terminal.imageUpload != null) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(12.dp),
+                                strokeWidth = 1.6.dp,
+                                color = c.accent,
+                            )
+                        } else {
+                            Icon(
+                                imageVector = Icons.Rounded.Image,
+                                contentDescription = "发送图片",
+                                tint = if (canPickImage) c.foreground.copy(alpha = 0.88f) else c.dim,
+                                modifier = Modifier.size(14.5.dp),
+                            )
+                        }
+                        Text(
+                            text = if (terminal.imageUpload != null) "上传中" else "图片",
+                            color = when {
+                                terminal.imageUpload != null -> c.accent
+                                canPickImage -> c.foreground.copy(alpha = 0.88f)
+                                else -> c.dim
+                            },
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.Medium,
+                        )
+                    }
                     Spacer(Modifier.weight(1f))
                     DirectionalPadPopoverKey(
                         expanded = dpadOpen,

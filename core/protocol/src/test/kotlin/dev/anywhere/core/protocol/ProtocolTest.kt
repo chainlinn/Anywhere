@@ -1,7 +1,11 @@
 package dev.anywhere.core.protocol
 
 import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.int
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
@@ -14,6 +18,7 @@ import java.io.OutputStream
 import java.io.PipedInputStream
 import java.io.PipedOutputStream
 import java.nio.charset.StandardCharsets
+import java.util.Base64
 import kotlin.concurrent.thread
 
 class ProtocolTest {
@@ -191,6 +196,144 @@ class ProtocolTest {
         assertTrue(capturedReq.contains("\"machine.exec\""))
         assertTrue(capturedReq.contains("\"on\":\"company\""))
         assertTrue(capturedReq.contains(expectedInputB64))
+
+        doneLatch.countDown()
+        client.close()
+        server.join(2000)
+    }
+
+    @Test
+    fun coreClientPutTerminalFileUsesChunkedUploadForLargeLocalPayload() = runBlocking {
+        val c2sIn = PipedInputStream(512 * 1024)
+        val c2sOut = PipedOutputStream(c2sIn)
+        val s2cIn = PipedInputStream(65536)
+        val s2cOut = PipedOutputStream(s2cIn)
+
+        val transport = object : ByteTransport {
+            override val input: InputStream = s2cIn
+            override val output: OutputStream = c2sOut
+            override val isOpen: Boolean = true
+            override fun close() {
+                runCatching { c2sOut.close() }
+                runCatching { s2cIn.close() }
+            }
+        }
+
+        val payload = ByteArray(CoreClient.PUT_CHUNK_BYTES + 20_000) { (it * 31 and 0xFF).toByte() }
+        val reassembled = ByteArrayOutputStream(payload.size)
+        val methodsSeen = ArrayList<String>()
+        val doneLatch = java.util.concurrent.CountDownLatch(1)
+        val json = Json { ignoreUnknownKeys = true }
+
+        val server = thread(isDaemon = true) {
+            val serverReader = FrameReader(c2sIn)
+            serverReader.readHelloLine()
+            val helloReply = """{"jsonrpc":"2.0","id":0,"result":{"core":{"id":"abcd1234","name":"box"},"features":["framed","attach","events","status"],"framed":true,"generation":1,"methods":["hello","events.subscribe","terminal.list","terminal.get","terminal.attach","doc.get","terminal.put","terminal.put_begin","terminal.put_chunk","terminal.put_finish","terminal.put_abort"],"version":"0.1.23"}}""" + "\n"
+            s2cOut.write(helloReply.toByteArray(StandardCharsets.UTF_8))
+            s2cOut.flush()
+
+            var expectedOffset = 0
+            while (true) {
+                val frame = serverReader.readFrame() ?: break
+                val req = json.parseToJsonElement(String(frame.payload, StandardCharsets.UTF_8)).jsonObject
+                val id = req["id"]!!.jsonPrimitive.int
+                val method = req["method"]!!.jsonPrimitive.content
+                val params = req["params"]!!.jsonObject
+                methodsSeen.add(method)
+                val reply = when (method) {
+                    "terminal.put_begin" -> {
+                        val tr = params["transfer"]!!.jsonPrimitive.content
+                        """{"jsonrpc":"2.0","id":$id,"result":{"transfer":"$tr"}}"""
+                    }
+                    "terminal.put_chunk" -> {
+                        val off = params["offset"]!!.jsonPrimitive.int
+                        assertEquals(expectedOffset, off)
+                        val chunkBytes = Base64.getDecoder().decode(params["data"]!!.jsonPrimitive.content)
+                        reassembled.write(chunkBytes)
+                        expectedOffset += chunkBytes.size
+                        """{"jsonrpc":"2.0","id":$id,"result":{"bytes":$expectedOffset}}"""
+                    }
+                    "terminal.put_finish" -> {
+                        """{"jsonrpc":"2.0","id":$id,"result":{"path":"/tmp/hc/t7/shot.png","bytes":$expectedOffset}}"""
+                    }
+                    else -> """{"jsonrpc":"2.0","id":$id,"result":{}}"""
+                }
+                s2cOut.write(FrameEncoder.encodeData(0, reply.toByteArray(StandardCharsets.UTF_8)))
+                s2cOut.flush()
+                if (method == "terminal.put_finish") break
+            }
+            doneLatch.await(3, java.util.concurrent.TimeUnit.SECONDS)
+        }
+
+        val client = CoreClient.connect(transport)
+        val progressMarks = ArrayList<Float>()
+        val result = client.putTerminalFile(
+            address = "t7",
+            fileName = "shot.png",
+            bytes = payload,
+            onProgress = { progressMarks.add(it) },
+        )
+
+        assertEquals("/tmp/hc/t7/shot.png", result.path)
+        assertEquals(payload.size.toLong(), result.bytes)
+        assertArrayEquals(payload, reassembled.toByteArray())
+        assertEquals(
+            listOf("terminal.put_begin", "terminal.put_chunk", "terminal.put_chunk", "terminal.put_finish"),
+            methodsSeen,
+        )
+        assertEquals(1f, progressMarks.last(), 0.001f)
+
+        doneLatch.countDown()
+        client.close()
+        server.join(2000)
+    }
+
+    @Test
+    fun coreClientPutTerminalFileUsesSingleShotForFederatedRemoteTerminal() = runBlocking {
+        val c2sIn = PipedInputStream(512 * 1024)
+        val c2sOut = PipedOutputStream(c2sIn)
+        val s2cIn = PipedInputStream(65536)
+        val s2cOut = PipedOutputStream(s2cIn)
+
+        val transport = object : ByteTransport {
+            override val input: InputStream = s2cIn
+            override val output: OutputStream = c2sOut
+            override val isOpen: Boolean = true
+            override fun close() {
+                runCatching { c2sOut.close() }
+                runCatching { s2cIn.close() }
+            }
+        }
+
+        val payload = ByteArray(110 * 1024) { 0x5A }
+        var seenMethod = ""
+        var seenTerminal = ""
+        val doneLatch = java.util.concurrent.CountDownLatch(1)
+        val json = Json { ignoreUnknownKeys = true }
+
+        val server = thread(isDaemon = true) {
+            val serverReader = FrameReader(c2sIn)
+            serverReader.readHelloLine()
+            val helloReply = """{"jsonrpc":"2.0","id":0,"result":{"core":{"id":"abcd1234","name":"box"},"features":["framed","attach","events","status"],"framed":true,"generation":1,"methods":["hello","events.subscribe","terminal.list","terminal.get","terminal.attach","doc.get","terminal.put","terminal.put_begin","terminal.put_chunk","terminal.put_finish"],"version":"0.1.23"}}""" + "\n"
+            s2cOut.write(helloReply.toByteArray(StandardCharsets.UTF_8))
+            s2cOut.flush()
+
+            val frame = serverReader.readFrame()!!
+            val req = json.parseToJsonElement(String(frame.payload, StandardCharsets.UTF_8)).jsonObject
+            val id = req["id"]!!.jsonPrimitive.int
+            seenMethod = req["method"]!!.jsonPrimitive.content
+            seenTerminal = req["params"]!!.jsonObject["terminal"]!!.jsonPrimitive.content
+            val reply = """{"jsonrpc":"2.0","id":$id,"result":{"path":"/var/tmp/hc/t9/bug.jpg","bytes":${payload.size}}}"""
+            s2cOut.write(FrameEncoder.encodeData(0, reply.toByteArray(StandardCharsets.UTF_8)))
+            s2cOut.flush()
+            doneLatch.await(3, java.util.concurrent.TimeUnit.SECONDS)
+        }
+
+        val client = CoreClient.connect(transport)
+        val result = client.putTerminalFile(address = "company/t9", fileName = "bug.jpg", bytes = payload)
+        assertEquals("terminal.put", seenMethod)
+        assertEquals("company/t9", seenTerminal)
+        assertEquals("/var/tmp/hc/t9/bug.jpg", result.path)
 
         doneLatch.countDown()
         client.close()

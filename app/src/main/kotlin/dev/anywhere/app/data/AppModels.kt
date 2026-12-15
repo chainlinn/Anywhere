@@ -74,6 +74,16 @@ data class UnifiedTerminal(
 }
 
 @Immutable
+data class TerminalImageUploadUi(
+    val fileName: String,
+    val currentIndex: Int = 1,
+    val totalCount: Int = 1,
+    val stageLabel: String = "正在处理图片…",
+    val progress: Float? = null,
+    val sizeBytes: Long = 0L,
+)
+
+@Immutable
 data class ActiveTerminalUi(
     val globalKey: String,
     val hostId: String,
@@ -91,6 +101,7 @@ data class ActiveTerminalUi(
     val canLoadMoreHistory: Boolean = true,
     val isSyncingReplay: Boolean = false,
     val openTimelineOnLaunch: Boolean = false,
+    val imageUpload: TerminalImageUploadUi? = null,
 )
 
 @Immutable

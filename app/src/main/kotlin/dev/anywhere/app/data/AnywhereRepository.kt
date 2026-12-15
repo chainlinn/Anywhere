@@ -4,7 +4,9 @@ import android.content.Context
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
+import android.net.Uri
 import dev.anywhere.app.BuildConfig
+import dev.anywhere.app.ui.terminal.TerminalImageSender
 import dev.anywhere.app.data.timeline.InboxTracker
 import dev.anywhere.app.data.timeline.TerminalTimelineUi
 import dev.anywhere.app.data.timeline.TimelineBrief
@@ -123,6 +125,7 @@ class AnywhereRepository(private val appContext: Context) {
     val terminalFrameTick: StateFlow<Long> = _terminalFrameTick.asStateFlow()
 
     private var activeAttachJob: Job? = null
+    private var activeImageUploadJob: Job? = null
     private val activeAttachEpoch = AtomicLong(0L)
     @Volatile
     private var activeAttachClient: CoreClient? = null
@@ -1796,6 +1799,174 @@ class AnywhereRepository(private val appContext: Context) {
         sendTerminalRawBytes(bytes)
     }
 
+    fun cancelActiveImageUpload() {
+        val job = activeImageUploadJob
+        activeImageUploadJob = null
+        job?.cancel()
+        _state.update { s ->
+            val cur = s.activeTerminal
+            if (cur?.imageUpload != null) {
+                s.copy(activeTerminal = cur.copy(imageUpload = null))
+            } else {
+                s
+            }
+        }
+        if (job != null) flashToast("已取消图片上传")
+    }
+
+    /**
+     * Compresses (EXIF-corrected, HEIC-safe, max 1920px) and uploads 1..4 images to the active terminal's
+     * machine via `herdr-core` `terminal.put` (chunked on local entry core, natively relayed on 1/2-hop
+     * federated machines), then pastes the landed remote path(s) into the terminal WITHOUT pressing Enter
+     * so the user can add text instructions before submitting.
+     */
+    fun sendImagesToActiveTerminal(uris: List<Uri>) {
+        if (uris.isEmpty()) return
+        val act = _state.value.activeTerminal ?: return
+        if (activeImageUploadJob?.isActive == true) {
+            flashToast("正在上传图片，请稍候…")
+            return
+        }
+        val client = sessions[act.hostId]?.currentClient()
+        if (client == null || client.isClosed || !act.isConnected) {
+            flashToast("终端未连接，无法发送图片")
+            return
+        }
+
+        val batch = uris.take(4)
+        val targetKey = act.globalKey
+        val targetAddress = act.address
+        val isFederated = targetAddress.contains('/')
+
+        fun updateUpload(ui: TerminalImageUploadUi?) {
+            _state.update { s ->
+                val cur = s.activeTerminal
+                if (cur?.globalKey == targetKey) {
+                    s.copy(activeTerminal = cur.copy(imageUpload = ui))
+                } else {
+                    s
+                }
+            }
+        }
+
+        activeImageUploadJob = scope.launch(Dispatchers.IO) {
+            var sentCount = 0
+            var totalSentBytes = 0L
+            var lastError: String? = null
+            try {
+                for ((idx, uri) in batch.withIndex()) {
+                    val curIdx = idx + 1
+                    val total = batch.size
+                    updateUpload(
+                        TerminalImageUploadUi(
+                            fileName = if (total > 1) "图片 $curIdx/$total" else "正在读取图片",
+                            currentIndex = curIdx,
+                            totalCount = total,
+                            stageLabel = "正在压缩与校准方向…",
+                            progress = null,
+                        ),
+                    )
+                    val prepRes = TerminalImageSender.prepareImage(
+                        context = appContext,
+                        uri = uri,
+                        isFederatedRemote = isFederated,
+                    )
+                    val prepared = prepRes.getOrNull()
+                    if (prepared == null) {
+                        lastError = prepRes.exceptionOrNull()?.message ?: "图片读取失败"
+                        continue
+                    }
+
+                    val canShowChunkProgress = !isFederated &&
+                        prepared.bytes.size > CoreClient.PUT_CHUNK_THRESHOLD_BYTES &&
+                        client.hello.hasMethod("terminal.put_begin")
+                    updateUpload(
+                        TerminalImageUploadUi(
+                            fileName = prepared.fileName,
+                            currentIndex = curIdx,
+                            totalCount = total,
+                            stageLabel = if (isFederated) "正在经中继上传…" else "正在上传…",
+                            progress = if (canShowChunkProgress) 0f else null,
+                            sizeBytes = prepared.bytes.size.toLong(),
+                        ),
+                    )
+
+                    val putRes = try {
+                        client.putTerminalFile(
+                            address = targetAddress,
+                            fileName = prepared.fileName,
+                            bytes = prepared.bytes,
+                            onProgress = if (canShowChunkProgress) {
+                                { pct ->
+                                    updateUpload(
+                                        TerminalImageUploadUi(
+                                            fileName = prepared.fileName,
+                                            currentIndex = curIdx,
+                                            totalCount = total,
+                                            stageLabel = "正在上传…",
+                                            progress = pct,
+                                            sizeBytes = prepared.bytes.size.toLong(),
+                                        ),
+                                    )
+                                }
+                            } else {
+                                null
+                            },
+                        )
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (t: Throwable) {
+                        lastError = t.message?.take(90) ?: "上传失败"
+                        continue
+                    }
+
+                    // Guard against terminal switch during async upload
+                    val liveAct = _state.value.activeTerminal
+                    if (liveAct?.globalKey != targetKey || !liveAct.isConnected) break
+
+                    val safePath = TerminalImageSender.formatInjectedPath(putRes.path)
+                    if (safePath.isNotEmpty()) {
+                        val bracketed = liveAct.emulator.snapshot().bracketedPasteMode
+                        if (bracketed) {
+                            // Pure bracketed-pasted path triggers instant `[Image #N]` attachment in Claude Code / Pi / Codex
+                            sendTerminalRawBytes(VtKeyEncoder.encodeText(safePath, bracketedPaste = true))
+                            delay(25L)
+                            sendTerminalRawBytes(byteArrayOf(' '.code.toByte()))
+                        } else {
+                            sendTerminalRawBytes("$safePath ".toByteArray(Charsets.UTF_8))
+                        }
+                        sentCount++
+                        totalSentBytes += putRes.bytes
+                        if (curIdx < total) delay(60L)
+                    }
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } finally {
+                updateUpload(null)
+                if (activeImageUploadJob?.isActive != true) activeImageUploadJob = null
+            }
+
+            val sizeText = TerminalImageSender.formatCompactBytes(totalSentBytes)
+            when {
+                sentCount > 0 && lastError == null -> {
+                    val label = if (sentCount == 1) {
+                        "已发送图片 ($sizeText)，可补充文字后发送"
+                    } else {
+                        "已发送 $sentCount 张图片 ($sizeText)"
+                    }
+                    flashToast(label)
+                }
+                sentCount > 0 && lastError != null -> {
+                    flashToast("已发送 $sentCount/${batch.size} 张图片，部分失败：$lastError")
+                }
+                lastError != null -> {
+                    flashToast("图片发送失败：$lastError")
+                }
+            }
+        }
+    }
+
     fun sendTerminalSpecialKey(key: SpecialKey) {
         val act = _state.value.activeTerminal ?: return
         val snap = act.emulator.snapshot()
@@ -1896,6 +2067,8 @@ class AnywhereRepository(private val appContext: Context) {
         activeAttachEpoch.incrementAndGet()
         activeAttachJob?.cancel()
         activeAttachJob = null
+        activeImageUploadJob?.cancel()
+        activeImageUploadJob = null
         val ch = activeAttachChannel
         val client = activeAttachClient
         activeAttachChannel = null

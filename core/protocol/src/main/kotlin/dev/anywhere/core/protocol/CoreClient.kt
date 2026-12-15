@@ -12,6 +12,7 @@ import dev.anywhere.core.protocol.WireParsers.str
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
@@ -31,6 +32,7 @@ import java.io.Closeable
 import java.io.IOException
 import java.nio.charset.StandardCharsets
 import java.util.Base64
+import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
@@ -74,6 +76,11 @@ data class ExecResult(
 ) {
     val isSuccess: Boolean get() = code == 0 && !timedOut
 }
+
+data class PutFileResult(
+    val path: String,
+    val bytes: Long,
+)
 
 /**
  * Full-duplex multiplexed `herdr-core` Generation 1 framed client.
@@ -519,6 +526,136 @@ class CoreClient private constructor(
         return parseTerminal(res)
     }
 
+    suspend fun writeFile(
+        path: String,
+        bytes: ByteArray,
+        onMachine: String? = null,
+        timeoutMs: Long = 45_000L,
+    ): String {
+        if (bytes.size > MAX_PUT_FILE_BYTES) {
+            throw IOException("文件超过 8 MB 协议上限")
+        }
+        val b64 = Base64.getEncoder().encodeToString(bytes)
+        val res = call(
+            "file.write",
+            buildJsonObject {
+                put("path", path)
+                put("data", b64)
+                if (!onMachine.isNullOrBlank()) put("on", onMachine)
+            },
+            timeoutMs = timeoutMs,
+        ).jsonObject
+        return res.str("path")?.takeIf { it.isNotBlank() } ?: path
+    }
+
+    /**
+     * Uploads raw file bytes (e.g. a compressed photo/screenshot) beside [address] on that terminal's
+     * own machine and returns the remote filesystem path:
+     * - Local entry-core terminals (>96 KiB) with chunk support: uses `terminal.put_begin/put_chunk/put_finish`
+     *   for live progress, zero control-channel blocking, and clean `put_abort` cancellation.
+     * - Federated remote terminals (`machine/t7`) or compact payloads: uses `terminal.put` (relayed natively by core).
+     * - Older cores lacking `terminal.put`: falls back cleanly to `file.write` in `/tmp`.
+     */
+    suspend fun putTerminalFile(
+        address: String,
+        fileName: String,
+        bytes: ByteArray,
+        onProgress: ((Float) -> Unit)? = null,
+    ): PutFileResult {
+        if (bytes.isEmpty()) throw IOException("图片数据为空")
+        if (bytes.size > MAX_PUT_FILE_BYTES) throw IOException("图片体积超过 8 MB 协议上限")
+        val safeName = fileName.trim().ifBlank { "image.png" }
+
+        val isLocalToEntry = !address.contains('/')
+        val canChunk = isLocalToEntry &&
+            bytes.size > PUT_CHUNK_THRESHOLD_BYTES &&
+            hello.hasMethod("terminal.put_begin") &&
+            hello.hasMethod("terminal.put_chunk") &&
+            hello.hasMethod("terminal.put_finish")
+
+        if (canChunk) {
+            val transferId = UUID.randomUUID().toString().replace("-", "")
+            call(
+                "terminal.put_begin",
+                buildJsonObject {
+                    put("terminal", address)
+                    put("name", safeName)
+                    put("bytes", bytes.size)
+                    put("transfer", transferId)
+                },
+                timeoutMs = 15_000L,
+            )
+            try {
+                var offset = 0
+                val encoder = Base64.getEncoder()
+                while (offset < bytes.size) {
+                    val end = minOf(offset + PUT_CHUNK_BYTES, bytes.size)
+                    val piece = bytes.copyOfRange(offset, end)
+                    call(
+                        "terminal.put_chunk",
+                        buildJsonObject {
+                            put("transfer", transferId)
+                            put("offset", offset)
+                            put("data", encoder.encodeToString(piece))
+                        },
+                        timeoutMs = 25_000L,
+                    )
+                    offset = end
+                    onProgress?.invoke((offset.toFloat() / bytes.size.toFloat()).coerceIn(0f, 0.96f))
+                }
+                val fin = call(
+                    "terminal.put_finish",
+                    buildJsonObject { put("transfer", transferId) },
+                    timeoutMs = 20_000L,
+                ).jsonObject
+                onProgress?.invoke(1f)
+                val landed = fin.str("path")?.takeIf { it.isNotBlank() }
+                    ?: throw IOException("terminal.put_finish 未返回目标路径")
+                return PutFileResult(path = landed, bytes = fin.long("bytes") ?: bytes.size.toLong())
+            } catch (t: Throwable) {
+                if (hello.hasMethod("terminal.put_abort") && !closed.get()) {
+                    withContext(NonCancellable) {
+                        runCatching {
+                            call(
+                                "terminal.put_abort",
+                                buildJsonObject { put("transfer", transferId) },
+                                timeoutMs = 5_000L,
+                            )
+                        }
+                    }
+                }
+                throw t
+            }
+        }
+
+        if (hello.hasMethod("terminal.put")) {
+            val b64 = Base64.getEncoder().encodeToString(bytes)
+            val res = call(
+                "terminal.put",
+                buildJsonObject {
+                    put("terminal", address)
+                    put("name", safeName)
+                    put("data", b64)
+                },
+                timeoutMs = 60_000L,
+            ).jsonObject
+            onProgress?.invoke(1f)
+            val landed = res.str("path")?.takeIf { it.isNotBlank() }
+                ?: throw IOException("terminal.put 未返回目标路径")
+            return PutFileResult(path = landed, bytes = res.long("bytes") ?: bytes.size.toLong())
+        }
+
+        if (hello.hasMethod("file.write")) {
+            val machinePrefix = address.indexOf('/').takeIf { it > 0 }?.let { address.substring(0, it) }
+            val fallbackPath = "/tmp/anywhere-img-${System.currentTimeMillis()}-$safeName"
+            val landed = writeFile(path = fallbackPath, bytes = bytes, onMachine = machinePrefix, timeoutMs = 45_000L)
+            onProgress?.invoke(1f)
+            return PutFileResult(path = landed, bytes = bytes.size.toLong())
+        }
+
+        throw IOException("当前远端 hc 版本不支持 terminal.put 或 file.write")
+    }
+
     suspend fun runTerminal(
         argv: List<String> = emptyList(),
         line: String? = null,
@@ -597,6 +734,15 @@ class CoreClient private constructor(
                         put("fg", display.fg)
                         put("bg", display.bg)
                         put("cursor", display.cursor)
+                        if (display.cellWidthPx != null && display.cellHeightPx != null) {
+                            put(
+                                "cell",
+                                buildJsonArray {
+                                    add(JsonPrimitive(display.cellWidthPx))
+                                    add(JsonPrimitive(display.cellHeightPx))
+                                },
+                            )
+                        }
                     },
                 )
             }
@@ -619,6 +765,10 @@ class CoreClient private constructor(
     }
 
     companion object {
+        const val MAX_PUT_FILE_BYTES = 8 * 1024 * 1024
+        const val PUT_CHUNK_THRESHOLD_BYTES = 96 * 1024
+        const val PUT_CHUNK_BYTES = 128 * 1024
+
         private val REQUIRED_METHODS = setOf(
             "hello",
             "events.subscribe",
