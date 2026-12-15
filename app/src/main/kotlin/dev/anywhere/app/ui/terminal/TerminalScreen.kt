@@ -4,6 +4,8 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.graphics.Paint
+import android.graphics.Rect
+import android.graphics.RectF
 import android.graphics.Typeface
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.Animatable
@@ -71,6 +73,7 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.State
 import androidx.compose.runtime.derivedStateOf
@@ -126,6 +129,9 @@ import dev.anywhere.app.ui.theme.LocalAnywhereColors
 import dev.anywhere.core.vt.CellAttr
 import dev.anywhere.core.vt.SpecialKey
 import dev.anywhere.core.vt.TerminalPalette
+import dev.anywhere.core.vt.VtImageAsset
+import dev.anywhere.core.vt.VtImageViewportItem
+import dev.anywhere.core.vt.VtKittyDiacritics
 import dev.anywhere.core.vt.VtLogicalTextSnapshot
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -137,6 +143,14 @@ import kotlin.math.ceil
 import kotlin.math.floor
 import kotlin.math.hypot
 import kotlin.math.roundToInt
+
+private data class RenderedImageHit(
+    val left: Float,
+    val top: Float,
+    val right: Float,
+    val bottom: Float,
+    val asset: VtImageAsset,
+)
 
 private class FontFamilyCache(
     val regular: Typeface,
@@ -176,6 +190,7 @@ fun TerminalScreen(
     onSendMouseWheel: (up: Boolean, col: Int, row: Int) -> Unit,
     onResize: (Int, Int) -> Unit,
     onSetFitMode: (Boolean, Int, Int) -> Unit,
+    onCellMetricsChanged: (cellWidthPx: Int, cellHeightPx: Int) -> Unit = { _, _ -> },
     onFontSpChange: (Float) -> Unit,
     onLoadMoreHistory: () -> Unit = {},
     onInterrupt: () -> Unit,
@@ -213,6 +228,14 @@ fun TerminalScreen(
         mutableStateOf<Pair<VtLogicalTextSnapshot, EditorialDocument>?>(null)
     }
     var copyExtractJob by remember(terminal.globalKey) { mutableStateOf<Job?>(null) }
+    var inspectedImageAsset by remember(terminal.globalKey) { mutableStateOf<VtImageAsset?>(null) }
+    var pendingImageTapJob by remember(terminal.globalKey) { mutableStateOf<Job?>(null) }
+    val imageCache = remember(terminal.globalKey) { TerminalImageCache() }
+    DisposableEffect(imageCache) {
+        onDispose { imageCache.clear() }
+    }
+    val bitmapDecodeTick = remember(terminal.globalKey) { mutableLongStateOf(0L) }
+    val renderedImageHits = remember(terminal.globalKey) { ArrayList<RenderedImageHit>(8) }
     var canvasSize by remember { mutableStateOf(IntSize.Zero) }
 
     // 2D Camera state (read inside Canvas DrawScope -> ZERO recompositions on pan/zoom/stream!)
@@ -240,6 +263,16 @@ fun TerminalScreen(
     val bgPaint = remember { Paint().apply { style = Paint.Style.FILL } }
     val cursorPaint = remember { Paint().apply { style = Paint.Style.FILL } }
     val linkUnderlinePaint = remember { Paint().apply { style = Paint.Style.FILL } }
+    val imagePaint = remember { Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG) }
+    val imgPlaceholderFillPaint = remember { Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL } }
+    val imgPlaceholderStrokePaint = remember {
+        Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeWidth = 1.5f
+        }
+    }
+    val imgSrcRect = remember { Rect() }
+    val imgDstRect = remember { RectF() }
     val runBuilder = remember { StringBuilder(256) }
 
     // Base cell metrics at scale = 1.0 (from real JetBrains Mono!)
@@ -274,6 +307,14 @@ fun TerminalScreen(
     }
     val phoneRows = remember(viewportH, baseCellH) {
         floor(viewportH / baseCellH).toInt().coerceIn(12, 95)
+    }
+
+    // Sync real logical cell pixel dimensions to VtEmulator & herdr-core DisplayFacts for crisp image aspect ratios
+    val logicalCellW = (baseCellW / density.density).roundToInt().coerceIn(5, 48)
+    val logicalCellH = (baseCellH / density.density).roundToInt().coerceIn(10, 96)
+    LaunchedEffect(terminal.globalKey, logicalCellW, logicalCellH, terminal.fitPhoneMode, terminal.isConnected) {
+        terminal.emulator.setCellPixelSize(logicalCellW, logicalCellH)
+        onCellMetricsChanged(logicalCellW, logicalCellH)
     }
 
     // Trigger debounced RESIZE whenever phone viewport dimensions or fontSp settle in `适配` mode
@@ -792,10 +833,12 @@ fun TerminalScreen(
 
                         if (longPressTriggered) return@awaitEachGesture
 
-                        // On finger up: inertial fling OR remote wheel coasting OR double-tap smart zoom toggle!
+                        // On finger up: inertial fling OR remote wheel coasting OR double-tap smart zoom toggle OR tap-to-inspect image!
                         if (!moved && !multiTouched) {
                             val now = System.currentTimeMillis()
                             if (now - lastTapMs < 290L && abs(downPos.x - lastTapX) < 120f) {
+                                pendingImageTapJob?.cancel()
+                                pendingImageTapJob = null
                                 lastTapMs = 0L
                                 if (!terminal.fitPhoneMode) {
                                     val (cols, _, _) = terminal.emulator.metrics()
@@ -819,6 +862,23 @@ fun TerminalScreen(
                             } else {
                                 lastTapMs = downTime
                                 lastTapX = downPos.x
+                                // Hit-test inline terminal images (top-most z-order first) -> open full-screen zoomable lightbox
+                                val hitImage = renderedImageHits.lastOrNull { hit ->
+                                    downPos.x in hit.left..hit.right && downPos.y in hit.top..hit.bottom
+                                }
+                                if (hitImage != null) {
+                                    pendingImageTapJob?.cancel()
+                                    if (terminal.fitPhoneMode) {
+                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        inspectedImageAsset = hitImage.asset
+                                    } else {
+                                        pendingImageTapJob = scope.launch {
+                                            delay(240L)
+                                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                            inspectedImageAsset = hitImage.asset
+                                        }
+                                    }
+                                }
                             }
                         } else if (moved && !multiTouched) {
                             val v = velocityTracker.calculateVelocity()
@@ -861,9 +921,11 @@ fun TerminalScreen(
         ) {
             // Draw-Only 120Hz Viewport-Culled Canvas (ZERO Compose Recomposition on PTY bytes or pan!)
             Canvas(modifier = Modifier.fillMaxSize()) {
-                // Subscribe DrawScope directly to incoming VT bytes & camera states
+                // Subscribe DrawScope directly to incoming VT bytes, decoded bitmaps & camera states
                 @Suppress("UNUSED_VARIABLE")
                 val tick = frameTickState.value
+                @Suppress("UNUSED_VARIABLE")
+                val imgTick = bitmapDecodeTick.longValue
                 val effScale = if (terminal.fitPhoneMode) 1f else wideScale.value
                 val curCamX = if (terminal.fitPhoneMode) 0f else camX.value
                 val curScrollBottom = scrollFromBottomPx.value
@@ -902,6 +964,77 @@ fun TerminalScreen(
                     nc.save()
                     nc.clipRect(padHPx, padVPx, size.width - padHPx, size.height - padVPx)
 
+                    renderedImageHits.clear()
+                    val placeholderFillArgb = if (darkTheme) 0xFF1A1E26.toInt() else 0xFFEEE8DC.toInt()
+                    val placeholderBorderArgb = if (darkTheme) 0xFF2D3442.toInt() else 0xFFD5CCB9.toInt()
+                    val hasInlineImages = slice.images.isNotEmpty()
+
+                    fun drawInlineImage(item: VtImageViewportItem) {
+                        val boxLeft = padHPx + item.startCol * cellW + item.cellOffsetX * effScale - curCamX
+                        val boxTop = padVPx + subPixelY + (item.topVirtualRow - slice.firstVirtualRow) * cellH + item.cellOffsetY * effScale
+                        val boxW = (item.cols * cellW).coerceAtLeast(1f)
+                        val boxH = (item.rows * cellH).coerceAtLeast(1f)
+                        if (boxLeft + boxW < padHPx || boxLeft > size.width - padHPx ||
+                            boxTop + boxH < padVPx || boxTop > size.height - padVPx
+                        ) {
+                            return
+                        }
+
+                        val asset = item.asset
+                        val rawSrcX = item.srcX.coerceIn(0, (asset.widthPx - 1).coerceAtLeast(0))
+                        val rawSrcY = item.srcY.coerceIn(0, (asset.heightPx - 1).coerceAtLeast(0))
+                        val rawSrcW = if (item.srcW > 0) item.srcW.coerceAtMost(asset.widthPx - rawSrcX) else (asset.widthPx - rawSrcX).coerceAtLeast(1)
+                        val rawSrcH = if (item.srcH > 0) item.srcH.coerceAtMost(asset.heightPx - rawSrcY) else (asset.heightPx - rawSrcY).coerceAtLeast(1)
+
+                        val drawWBox: Float
+                        val drawHBox: Float
+                        if (item.preserveAspectRatio && rawSrcW > 0 && rawSrcH > 0) {
+                            val fitRatio = minOf(boxW / rawSrcW.toFloat(), boxH / rawSrcH.toFloat())
+                            drawWBox = (rawSrcW * fitRatio).coerceAtLeast(1f)
+                            drawHBox = (rawSrcH * fitRatio).coerceAtLeast(1f)
+                        } else {
+                            drawWBox = boxW
+                            drawHBox = boxH
+                        }
+                        imgDstRect.set(boxLeft, boxTop, boxLeft + drawWBox, boxTop + drawHBox)
+                        renderedImageHits.add(
+                            RenderedImageHit(
+                                left = imgDstRect.left,
+                                top = imgDstRect.top,
+                                right = imgDstRect.right,
+                                bottom = imgDstRect.bottom,
+                                asset = asset,
+                            ),
+                        )
+
+                        val entry = imageCache.getOrDecodeAsync(asset, scope) {
+                            bitmapDecodeTick.longValue++
+                        }
+                        if (entry != null && !entry.bitmap.isRecycled) {
+                            val bmp = entry.bitmap
+                            val sx = (rawSrcX * entry.scaleX).roundToInt().coerceIn(0, (bmp.width - 1).coerceAtLeast(0))
+                            val sy = (rawSrcY * entry.scaleY).roundToInt().coerceIn(0, (bmp.height - 1).coerceAtLeast(0))
+                            val sw = (rawSrcW * entry.scaleX).roundToInt().coerceIn(1, (bmp.width - sx).coerceAtLeast(1))
+                            val sh = (rawSrcH * entry.scaleY).roundToInt().coerceIn(1, (bmp.height - sy).coerceAtLeast(1))
+                            imgSrcRect.set(sx, sy, sx + sw, sy + sh)
+                            nc.drawBitmap(bmp, imgSrcRect, imgDstRect, imagePaint)
+                        } else {
+                            imgPlaceholderFillPaint.color = placeholderFillArgb
+                            imgPlaceholderStrokePaint.color = placeholderBorderArgb
+                            val radius = (6f * effScale).coerceIn(3f, 10f)
+                            nc.drawRoundRect(imgDstRect, radius, radius, imgPlaceholderFillPaint)
+                            nc.drawRoundRect(imgDstRect, radius, radius, imgPlaceholderStrokePaint)
+                        }
+                    }
+
+                    // Pass 1: Background-layered images (Kitty z < 0)
+                    if (hasInlineImages) {
+                        for (img in slice.images) {
+                            if (img.zIndex < 0) drawInlineImage(img)
+                        }
+                    }
+
+                    // Pass 2: Terminal text grid (skipping literal Kitty U+10EEEE placeholder glyphs)
                     for (i in slice.lines.indices) {
                         val row = slice.lines[i]
                         val topY = padVPx + subPixelY + i * cellH
@@ -963,7 +1096,8 @@ fun TerminalScreen(
                                 if ((a and (CellAttr.WIDE or CellAttr.WIDE_CONT)) != 0) break
                                 if (a != attr || row.fg[col] != row.fg[startCol] || row.bg[col] != row.bg[startCol]) break
                                 if (rowLinks != null && (rowLinks[col] != 0) != isLinked) break
-                                runBuilder.appendCodePoint(row.codepoints[col])
+                                val cp = row.codepoints[col]
+                                runBuilder.appendCodePoint(if (cp == VtKittyDiacritics.PLACEHOLDER_CP) ' '.code else cp)
                                 col++
                             }
                             val runCount = col - startCol
@@ -993,7 +1127,14 @@ fun TerminalScreen(
                         }
                     }
 
-                    // Crisp Live Cursor Block (when visible in camera viewport)
+                    // Pass 3: Foreground inline images (Kitty z >= 0, iTerm2 OSC 1337, Sixel)
+                    if (hasInlineImages) {
+                        for (img in slice.images) {
+                            if (img.zIndex >= 0) drawInlineImage(img)
+                        }
+                    }
+
+                    // Pass 4: Crisp Live Cursor Block (when visible in camera viewport)
                     if (slice.cursorVisible &&
                         slice.cursorVirtualRow >= slice.firstVirtualRow &&
                         slice.cursorVirtualRow < slice.firstVirtualRow + slice.lines.size
@@ -1286,7 +1427,23 @@ fun TerminalScreen(
         }
     }
 
-    AnimatedVisibility(
+    // Full-Screen Zoomable Inline Image Lightbox (Tap any rendered Kitty / iTerm2 / Sixel image)
+    androidx.compose.animation.AnimatedVisibility(
+        visible = inspectedImageAsset != null,
+        enter = fadeIn(tween(150)) + scaleIn(tween(170), initialScale = 0.96f),
+        exit = fadeOut(tween(120)) + scaleOut(tween(120), targetScale = 0.96f),
+    ) {
+        inspectedImageAsset?.let { asset ->
+            TerminalImageLightbox(
+                asset = asset,
+                imageCache = imageCache,
+                onDismiss = { inspectedImageAsset = null },
+                onShowToast = onShowToast,
+            )
+        }
+    }
+
+    androidx.compose.animation.AnimatedVisibility(
         visible = timelineOpen,
         enter = fadeIn(tween(160)),
         exit = fadeOut(tween(120)),

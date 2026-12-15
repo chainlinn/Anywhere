@@ -1,5 +1,9 @@
 package dev.anywhere.core.vt
 
+import java.io.ByteArrayOutputStream
+import kotlin.math.ceil
+import kotlin.math.roundToInt
+
 /**
  * Lightweight immutable slice of ONLY the rows visible inside the 2D camera viewport.
  * Enables O(1) sub-pixel scrolling across 5,000+ scrollback lines without cloning the full screen.
@@ -22,6 +26,7 @@ class VtViewportSlice(
     val mouseTrackingEnabled: Boolean = false,
     val mouseSgrMode: Boolean = false,
     val altScrollMode: Boolean = false,
+    val images: List<VtImageViewportItem> = emptyList(),
 )
 
 /**
@@ -67,10 +72,19 @@ class VtEmulator(
 
     private var curFg: Int = TerminalPalette.COLOR_DEFAULT
     private var curBg: Int = TerminalPalette.COLOR_DEFAULT
+    private var curUnderlineColor: Int = TerminalPalette.COLOR_DEFAULT
     private var curAttrs: Int = 0
     private var curLinkId: Int = 0
     private val hyperlinkList = ArrayList<String>(16)
     private val hyperlinkIndex = HashMap<String, Int>(16)
+
+    // Inline image graphics state (Kitty APC, iTerm2 OSC 1337, Sixel DCS)
+    private var scrolledOutTotal: Long = 0L
+    private var cellWidthPx: Int = 9
+    private var cellHeightPx: Int = 18
+    private var imageStore = VtImageStore()
+    private var lastPlaceholderRow: Int = -1
+    private var lastPlaceholderCol: Int = -1
 
     private var cursorVisible: Boolean = true
     private var appCursorMode: Boolean = false
@@ -89,7 +103,20 @@ class VtEmulator(
 
     // Escape parser state
     private enum class ParseState {
-        GROUND, ESC, ESC_INTERMEDIATE, CSI_ENTRY, OSC_STRING, OSC_ESC, IGNORE_ST, IGNORE_ST_ESC
+        GROUND,
+        ESC,
+        ESC_INTERMEDIATE,
+        CSI_ENTRY,
+        OSC_STRING,
+        OSC_ESC,
+        APC_START,
+        APC_KITTY,
+        APC_KITTY_ESC,
+        DCS_START,
+        DCS_SIXEL,
+        DCS_SIXEL_ESC,
+        IGNORE_ST,
+        IGNORE_ST_ESC,
     }
 
     private var state: ParseState = ParseState.GROUND
@@ -97,8 +124,20 @@ class VtEmulator(
     private val csiBuf = StringBuilder(64)
     private val oscBytes = ByteArray(4096)
     private var oscLen: Int = 0
+    private var oscLargeBuf: ByteArrayOutputStream? = null
+    private var oscOverflowed: Boolean = false
+    private var apcBuf: ByteArrayOutputStream? = null
+    private var apcOverflowed: Boolean = false
+    private val dcsParams = StringBuilder(32)
+    private var dcsBuf: ByteArrayOutputStream? = null
+    private var dcsOverflowed: Boolean = false
 
     private val grid: Array<VtRow> get() = if (usingAlt) altGrid else mainGrid
+
+    fun setCellPixelSize(widthPx: Int, heightPx: Int) = synchronized(lock) {
+        cellWidthPx = widthPx.coerceIn(4, 96)
+        cellHeightPx = heightPx.coerceIn(8, 192)
+    }
 
     fun feed(bytes: ByteArray, offset: Int = 0, length: Int = bytes.size): Long = synchronized(lock) {
         val end = (offset + length).coerceAtMost(bytes.size)
@@ -176,8 +215,15 @@ class VtEmulator(
             scrollBottom = stateSnap.scrollBottom
             curFg = stateSnap.curFg
             curBg = stateSnap.curBg
+            curUnderlineColor = stateSnap.curUnderlineColor
             curAttrs = stateSnap.curAttrs
             curLinkId = stateSnap.curLinkId
+            scrolledOutTotal = stateSnap.scrolledOutTotal
+            cellWidthPx = stateSnap.cellWidthPx
+            cellHeightPx = stateSnap.cellHeightPx
+            imageStore = stateSnap.imageStore
+            lastPlaceholderRow = -1
+            lastPlaceholderCol = -1
             hyperlinkList.clear()
             hyperlinkList.addAll(stateSnap.hyperlinks)
             hyperlinkIndex.clear()
@@ -200,6 +246,20 @@ class VtEmulator(
             if (oscLen > 0) {
                 System.arraycopy(stateSnap.oscSnapshot, 0, oscBytes, 0, oscLen)
             }
+            oscLargeBuf = stateSnap.oscLargeSnapshot?.let { bytes ->
+                ByteArrayOutputStream(bytes.size).apply { write(bytes) }
+            }
+            oscOverflowed = stateSnap.oscOverflowed
+            apcBuf = stateSnap.apcSnapshot?.let { bytes ->
+                ByteArrayOutputStream(bytes.size).apply { write(bytes) }
+            }
+            apcOverflowed = stateSnap.apcOverflowed
+            dcsParams.setLength(0)
+            dcsParams.append(stateSnap.dcsParamsText)
+            dcsBuf = stateSnap.dcsSnapshot?.let { bytes ->
+                ByteArrayOutputStream(bytes.size).apply { write(bytes) }
+            }
+            dcsOverflowed = stateSnap.dcsOverflowed
             generation++
             generation
         }
@@ -223,8 +283,13 @@ class VtEmulator(
         val scrollBottom: Int,
         val curFg: Int,
         val curBg: Int,
+        val curUnderlineColor: Int,
         val curAttrs: Int,
         val curLinkId: Int,
+        val scrolledOutTotal: Long,
+        val cellWidthPx: Int,
+        val cellHeightPx: Int,
+        val imageStore: VtImageStore,
         val hyperlinks: List<String>,
         val cursorVisible: Boolean,
         val appCursorMode: Boolean,
@@ -241,6 +306,13 @@ class VtEmulator(
         val csiBufText: String,
         val oscSnapshot: ByteArray,
         val oscLen: Int,
+        val oscLargeSnapshot: ByteArray?,
+        val oscOverflowed: Boolean,
+        val apcSnapshot: ByteArray?,
+        val apcOverflowed: Boolean,
+        val dcsParamsText: String,
+        val dcsSnapshot: ByteArray?,
+        val dcsOverflowed: Boolean,
     )
 
     private fun exportTransferState(): TransferState = synchronized(lock) {
@@ -263,8 +335,13 @@ class VtEmulator(
             scrollBottom = scrollBottom,
             curFg = curFg,
             curBg = curBg,
+            curUnderlineColor = curUnderlineColor,
             curAttrs = curAttrs,
             curLinkId = curLinkId,
+            scrolledOutTotal = scrolledOutTotal,
+            cellWidthPx = cellWidthPx,
+            cellHeightPx = cellHeightPx,
+            imageStore = imageStore.snapshotCopy(),
             hyperlinks = ArrayList(hyperlinkList),
             cursorVisible = cursorVisible,
             appCursorMode = appCursorMode,
@@ -281,6 +358,13 @@ class VtEmulator(
             csiBufText = csiBuf.toString(),
             oscSnapshot = oscBytes.copyOf(oscLen),
             oscLen = oscLen,
+            oscLargeSnapshot = oscLargeBuf?.toByteArray(),
+            oscOverflowed = oscOverflowed,
+            apcSnapshot = apcBuf?.toByteArray(),
+            apcOverflowed = apcOverflowed,
+            dcsParamsText = dcsParams.toString(),
+            dcsSnapshot = dcsBuf?.toByteArray(),
+            dcsOverflowed = dcsOverflowed,
         )
     }
 
@@ -344,6 +428,7 @@ class VtEmulator(
                 activeGrid[(vIdx - sbSize).coerceIn(0, rows - 1)].copyOf()
             }
         }
+        val visibleImages = collectViewportImages(start, count, sbSize, slice)
         VtViewportSlice(
             generation = generation,
             cols = cols,
@@ -362,7 +447,184 @@ class VtEmulator(
             mouseTrackingEnabled = mouseTrackingMask != 0,
             mouseSgrMode = mouseSgrMode,
             altScrollMode = altScrollMode,
+            images = visibleImages,
         )
+    }
+
+    private fun collectViewportImages(
+        firstVirtualRow: Int,
+        rowCount: Int,
+        sbSize: Int,
+        slice: Array<VtRow>,
+    ): List<VtImageViewportItem> {
+        val placements = if (usingAlt) imageStore.altPlacements else imageStore.mainPlacements
+        val hasVirtual = imageStore.virtualPlacements.isNotEmpty()
+        if (placements.isEmpty() && !hasVirtual) return emptyList()
+
+        val endVirtualExclusive = firstVirtualRow + rowCount
+        val baseAbsRow = if (usingAlt) 0L else scrolledOutTotal - sbSize
+        val out = ArrayList<VtImageViewportItem>(placements.size.coerceAtMost(8))
+
+        for (p in placements) {
+            val topVirt = (p.anchorAbsRow - baseAbsRow).toInt()
+            val botVirtExclusive = topVirt + p.rows
+            if (botVirtExclusive <= firstVirtualRow || topVirt >= endVirtualExclusive) continue
+            val asset = imageStore.assetsByUid[p.assetUid] ?: continue
+            out.add(
+                VtImageViewportItem(
+                    placementUid = p.placementUid,
+                    asset = asset,
+                    topVirtualRow = topVirt,
+                    startCol = p.startCol,
+                    cols = p.cols,
+                    rows = p.rows,
+                    cellOffsetX = p.cellOffsetX,
+                    cellOffsetY = p.cellOffsetY,
+                    srcX = p.srcX,
+                    srcY = p.srcY,
+                    srcW = p.srcW,
+                    srcH = p.srcH,
+                    preserveAspectRatio = p.preserveAspectRatio,
+                    zIndex = p.zIndex,
+                ),
+            )
+        }
+
+        if (hasVirtual && slice.isNotEmpty()) {
+            collectKittyUnicodePlaceholders(firstVirtualRow, slice, out)
+        }
+
+        if (out.size > 1) {
+            out.sortWith(compareBy<VtImageViewportItem> { it.zIndex }.thenBy { it.placementUid })
+        }
+        return out
+    }
+
+    /**
+     * Synthesizes viewport image items from Kitty Unicode Placeholder (`U+10EEEE`) grid cells.
+     * Supports standard `fg` 24-bit image ID (+ optional 3rd diacritic MSB) and `underlineColor` placement ID.
+     */
+    private fun collectKittyUnicodePlaceholders(
+        firstVirtualRow: Int,
+        slice: Array<VtRow>,
+        out: MutableList<VtImageViewportItem>,
+    ) {
+        data class RunKey(val imageId: Int, val placementId: Int, val virtualTopRow: Int, val startCol: Int)
+        data class RunBounds(
+            val vp: VtImagePlacement,
+            val asset: VtImageAsset,
+            var minVRow: Int,
+            var maxVRow: Int,
+            var minCol: Int,
+            var maxCol: Int,
+            var minSrcRow: Int,
+            var maxSrcRow: Int,
+            var minSrcCol: Int,
+            var maxSrcCol: Int,
+        )
+
+        val groups = LinkedHashMap<RunKey, RunBounds>()
+        for (i in slice.indices) {
+            val row = slice[i]
+            val kpArr = row.kittyPlaceholders ?: continue
+            val vRow = firstVirtualRow + i
+            var lastImgId = 0
+            var lastPid = 0
+            var lastSrcRow = 0
+            var expectedNextSrcCol = 0
+
+            for (c in 0 until row.cols) {
+                if (row.codepoints[c] != VtKittyDiacritics.PLACEHOLDER_CP) {
+                    lastImgId = 0
+                    continue
+                }
+                val packed = kpArr[c]
+                val fgRaw = row.fg[c]
+                val low24 = if (fgRaw != TerminalPalette.COLOR_DEFAULT) (fgRaw and 0x00FF_FFFF) else 0
+                val msb = VtKittyDiacritics.unpackMsb(packed)
+                val imgId = low24 or (msb shl 24)
+                if (imgId <= 0) continue
+
+                val ucRaw = row.underlineColorAt(c)
+                val pid = if (ucRaw != TerminalPalette.COLOR_DEFAULT) (ucRaw and 0x00FF_FFFF) else 0
+
+                val rawR = VtKittyDiacritics.unpackRow(packed)
+                val rawC = VtKittyDiacritics.unpackCol(packed)
+                val srcRow = if (rawR != VtKittyDiacritics.UNSPECIFIED_COORD) rawR else if (imgId == lastImgId) lastSrcRow else 0
+                val srcCol = if (rawC != VtKittyDiacritics.UNSPECIFIED_COORD) rawC else if (imgId == lastImgId && pid == lastPid) expectedNextSrcCol else 0
+
+                lastImgId = imgId
+                lastPid = pid
+                lastSrcRow = srcRow
+                expectedNextSrcCol = srcCol + 1
+
+                val vp = imageStore.virtualPlacements[VtImageStore.virtualKey(imgId, pid)]
+                    ?: imageStore.virtualPlacements[VtImageStore.virtualKey(imgId, 0)]
+                    ?: continue
+                val asset = imageStore.assetsByUid[vp.assetUid] ?: continue
+
+                val anchorVRow = vRow - srcRow
+                val anchorCol = c - srcCol
+                val key = RunKey(imgId, pid, anchorVRow, anchorCol)
+                val existing = groups[key]
+                if (existing == null) {
+                    groups[key] = RunBounds(
+                        vp = vp,
+                        asset = asset,
+                        minVRow = vRow,
+                        maxVRow = vRow,
+                        minCol = c,
+                        maxCol = c,
+                        minSrcRow = srcRow,
+                        maxSrcRow = srcRow,
+                        minSrcCol = srcCol,
+                        maxSrcCol = srcCol,
+                    )
+                } else {
+                    if (vRow < existing.minVRow) existing.minVRow = vRow
+                    if (vRow > existing.maxVRow) existing.maxVRow = vRow
+                    if (c < existing.minCol) existing.minCol = c
+                    if (c > existing.maxCol) existing.maxCol = c
+                    if (srcRow < existing.minSrcRow) existing.minSrcRow = srcRow
+                    if (srcRow > existing.maxSrcRow) existing.maxSrcRow = srcRow
+                    if (srcCol < existing.minSrcCol) existing.minSrcCol = srcCol
+                    if (srcCol > existing.maxSrcCol) existing.maxSrcCol = srcCol
+                }
+            }
+        }
+
+        for ((key, b) in groups) {
+            val totalCols = b.vp.cols.coerceAtLeast(b.maxSrcCol + 1).coerceAtLeast(1)
+            val totalRows = b.vp.rows.coerceAtLeast(b.maxSrcRow + 1).coerceAtLeast(1)
+            val baseSrcX = b.vp.srcX
+            val baseSrcY = b.vp.srcY
+            val baseSrcW = if (b.vp.srcW > 0) b.vp.srcW else (b.asset.widthPx - baseSrcX).coerceAtLeast(1)
+            val baseSrcH = if (b.vp.srcH > 0) b.vp.srcH else (b.asset.heightPx - baseSrcY).coerceAtLeast(1)
+
+            val visCols = (b.maxCol - b.minCol + 1).coerceAtLeast(1)
+            val visRows = (b.maxVRow - b.minVRow + 1).coerceAtLeast(1)
+            val cropX = baseSrcX + (baseSrcW.toLong() * b.minSrcCol / totalCols).toInt()
+            val cropY = baseSrcY + (baseSrcH.toLong() * b.minSrcRow / totalRows).toInt()
+            val cropW = (baseSrcW.toLong() * visCols / totalCols).toInt().coerceAtLeast(1)
+            val cropH = (baseSrcH.toLong() * visRows / totalRows).toInt().coerceAtLeast(1)
+
+            out.add(
+                VtImageViewportItem(
+                    placementUid = b.vp.placementUid xor ((key.virtualTopRow.toLong() shl 20) xor key.startCol.toLong()),
+                    asset = b.asset,
+                    topVirtualRow = b.minVRow,
+                    startCol = b.minCol,
+                    cols = visCols,
+                    rows = visRows,
+                    srcX = cropX,
+                    srcY = cropY,
+                    srcW = cropW,
+                    srcH = cropH,
+                    preserveAspectRatio = true,
+                    zIndex = b.vp.zIndex,
+                ),
+            )
+        }
     }
 
     fun metrics(): Triple<Int, Int, Int> = synchronized(lock) {
@@ -613,7 +875,7 @@ class VtEmulator(
                         val rawAttr = row.attrs[col]
                         if ((rawAttr and CellAttr.WIDE_CONT) != 0) continue
                         val cp = row.codepoints[col]
-                        if (cp !in 0..0x10FFFF) continue
+                        if (cp == VtKittyDiacritics.PLACEHOLDER_CP || cp !in 0..0x10FFFF) continue
 
                         val styleAttr = rawAttr and STYLE_ATTR_MASK
                         val cellFg = row.fg[col]
@@ -712,6 +974,8 @@ class VtEmulator(
             val overflow = (curRow - (newRows - 1)).coerceAtLeast(0).coerceAtMost(oldRows - newRows)
             if (pushToScrollback && overflow > 0) {
                 for (r in 0 until overflow) pushScrollback(old[r].copyOf())
+                scrolledOutTotal += overflow
+                imageStore.pruneMainBefore(scrolledOutTotal - sbCount)
             }
             for (r in 0 until newRows) {
                 val src = old[r + overflow]
@@ -730,6 +994,13 @@ class VtEmulator(
             utf8Remaining = 0
             csiBuf.setLength(0)
             oscLen = 0
+            oscLargeBuf = null
+            oscOverflowed = false
+            apcBuf = null
+            apcOverflowed = false
+            dcsParams.setLength(0)
+            dcsBuf = null
+            dcsOverflowed = false
             return
         }
 
@@ -759,9 +1030,97 @@ class VtEmulator(
                     finishOsc()
                     state = ParseState.GROUND
                 } else {
-                    if (oscLen < oscBytes.size) oscBytes[oscLen++] = 0x1B.toByte()
+                    appendOscByte(0x1B)
                     state = ParseState.OSC_STRING
                     processOsc(b)
+                }
+            }
+            ParseState.APC_START -> {
+                if (b == 'G'.code) {
+                    apcBuf = ByteArrayOutputStream(2048)
+                    apcOverflowed = false
+                    state = ParseState.APC_KITTY
+                } else if (b == 0x1B) {
+                    state = ParseState.IGNORE_ST_ESC
+                } else {
+                    state = ParseState.IGNORE_ST
+                }
+            }
+            ParseState.APC_KITTY -> {
+                if (b == 0x1B) {
+                    state = ParseState.APC_KITTY_ESC
+                } else if (!apcOverflowed) {
+                    val buf = apcBuf
+                    if (buf != null && buf.size() < VtImageStore.MAX_STREAM_GRAPHIC_BYTES) {
+                        buf.write(b)
+                    } else {
+                        apcOverflowed = true
+                        apcBuf = null
+                    }
+                }
+            }
+            ParseState.APC_KITTY_ESC -> {
+                if (b == '\\'.code) {
+                    val payload = if (!apcOverflowed) apcBuf?.toByteArray() else null
+                    apcBuf = null
+                    apcOverflowed = false
+                    state = ParseState.GROUND
+                    if (payload != null) handleKittyGraphics(payload)
+                } else {
+                    if (!apcOverflowed) {
+                        val buf = apcBuf
+                        if (buf != null && buf.size() + 2 <= VtImageStore.MAX_STREAM_GRAPHIC_BYTES) {
+                            buf.write(0x1B)
+                            buf.write(b)
+                        } else {
+                            apcOverflowed = true
+                            apcBuf = null
+                        }
+                    }
+                    state = if (b == 0x1B) ParseState.APC_KITTY_ESC else ParseState.APC_KITTY
+                }
+            }
+            ParseState.DCS_START -> {
+                when {
+                    b == 'q'.code -> {
+                        dcsBuf = ByteArrayOutputStream(4096)
+                        dcsOverflowed = false
+                        state = ParseState.DCS_SIXEL
+                    }
+                    (b in '0'.code..'9'.code) || b == ';'.code -> {
+                        if (dcsParams.length < 32) dcsParams.append(b.toChar())
+                    }
+                    b == 0x1B -> state = ParseState.IGNORE_ST_ESC
+                    else -> {
+                        dcsParams.setLength(0)
+                        state = ParseState.IGNORE_ST
+                    }
+                }
+            }
+            ParseState.DCS_SIXEL -> {
+                if (b == 0x1B) {
+                    state = ParseState.DCS_SIXEL_ESC
+                } else if (!dcsOverflowed) {
+                    val buf = dcsBuf
+                    if (buf != null && buf.size() < VtImageStore.MAX_STREAM_GRAPHIC_BYTES) {
+                        buf.write(b)
+                    } else {
+                        dcsOverflowed = true
+                        dcsBuf = null
+                    }
+                }
+            }
+            ParseState.DCS_SIXEL_ESC -> {
+                if (b == '\\'.code) {
+                    val payload = if (!dcsOverflowed) dcsBuf?.toByteArray() else null
+                    val paramsStr = dcsParams.toString()
+                    dcsParams.setLength(0)
+                    dcsBuf = null
+                    dcsOverflowed = false
+                    state = ParseState.GROUND
+                    if (payload != null) handleSixelGraphics(paramsStr, payload)
+                } else {
+                    state = if (b == 0x1B) ParseState.DCS_SIXEL_ESC else ParseState.DCS_SIXEL
                 }
             }
             ParseState.IGNORE_ST -> {
@@ -820,10 +1179,19 @@ class VtEmulator(
             }
             ']'.code -> {
                 oscLen = 0
+                oscLargeBuf = null
+                oscOverflowed = false
                 state = ParseState.OSC_STRING
             }
-            'P'.code, '_'.code, '^'.code, 'X'.code -> {
-                // DCS, APC, PM, SOS -> ignore until ST
+            '_'.code -> {
+                state = ParseState.APC_START
+            }
+            'P'.code -> {
+                dcsParams.setLength(0)
+                state = ParseState.DCS_START
+            }
+            '^'.code, 'X'.code -> {
+                // PM, SOS -> ignore until ST
                 state = ParseState.IGNORE_ST
             }
             '7'.code -> {
@@ -898,11 +1266,57 @@ class VtEmulator(
                 state = ParseState.GROUND
             }
             0x1B -> state = ParseState.OSC_ESC
-            else -> if (oscLen < oscBytes.size) oscBytes[oscLen++] = b.toByte()
+            else -> appendOscByte(b)
         }
     }
 
+    private fun appendOscByte(b: Int) {
+        if (oscOverflowed) return
+        val large = oscLargeBuf
+        if (large != null) {
+            if (large.size() < VtImageStore.MAX_STREAM_GRAPHIC_BYTES) {
+                large.write(b)
+            } else {
+                oscOverflowed = true
+                oscLargeBuf = null
+            }
+            return
+        }
+        if (oscLen < oscBytes.size) {
+            oscBytes[oscLen++] = b.toByte()
+            // Promote ONLY iTerm2 OSC 1337 File= payloads to unbounded streaming buffer (0 alloc for normal OSC!)
+            if (oscLen == ITERM2_OSC_PREFIX.size && matchesIterm2Prefix()) {
+                val promoted = ByteArrayOutputStream(8192)
+                promoted.write(oscBytes, 0, oscLen)
+                oscLargeBuf = promoted
+            }
+        }
+    }
+
+    private fun matchesIterm2Prefix(): Boolean {
+        for (i in ITERM2_OSC_PREFIX.indices) {
+            if (oscBytes[i] != ITERM2_OSC_PREFIX[i]) return false
+        }
+        return true
+    }
+
     private fun finishOsc() {
+        val large = oscLargeBuf
+        oscLargeBuf = null
+        val overflowed = oscOverflowed
+        oscOverflowed = false
+        if (overflowed) {
+            oscLen = 0
+            return
+        }
+        if (large != null) {
+            oscLen = 0
+            val bytes = large.toByteArray()
+            if (bytes.size > ITERM2_OSC_PREFIX.size) {
+                handleIterm2Osc1337(bytes)
+            }
+            return
+        }
         val raw = if (oscLen > 0) String(oscBytes, 0, oscLen, Charsets.UTF_8) else ""
         oscLen = 0
         val sep = raw.indexOf(';')
@@ -922,9 +1336,383 @@ class VtEmulator(
         }
     }
 
+    // ---- Terminal Image Graphics Handlers (Kitty APC / iTerm2 OSC 1337 / Sixel DCS) ----
+
+    private fun handleKittyGraphics(raw: ByteArray) {
+        if (raw.isEmpty()) return
+        var semiIdx = -1
+        for (i in raw.indices) {
+            if (raw[i] == ';'.code.toByte()) {
+                semiIdx = i
+                break
+            }
+        }
+        val ctrlStr = if (semiIdx >= 0) {
+            String(raw, 0, semiIdx, Charsets.US_ASCII)
+        } else {
+            String(raw, 0, raw.size, Charsets.US_ASCII)
+        }
+        val chunkParams = parseKittyParams(ctrlStr)
+        val payloadOff = if (semiIdx >= 0) semiIdx + 1 else raw.size
+        val payloadLen = (raw.size - payloadOff).coerceAtLeast(0)
+        val moreChunks = chunkParams["m"] == "1"
+
+        val params: Map<String, String>
+        val base64Payload: String
+        val pending = imageStore.pendingKitty
+        if (pending != null) {
+            if (payloadLen > 0 && pending.payload.size() + payloadLen <= VtImageStore.MAX_STREAM_GRAPHIC_BYTES) {
+                pending.payload.write(raw, payloadOff, payloadLen)
+            }
+            if (moreChunks) return
+            imageStore.pendingKitty = null
+            val merged = LinkedHashMap<String, String>(pending.params)
+            for ((k, v) in chunkParams) {
+                if (k != "m") merged.putIfAbsent(k, v)
+            }
+            params = merged
+            base64Payload = pending.payload.toString(Charsets.US_ASCII.name())
+        } else if (moreChunks) {
+            val transfer = PendingKittyTransfer(LinkedHashMap(chunkParams))
+            if (payloadLen > 0) transfer.payload.write(raw, payloadOff, payloadLen)
+            imageStore.pendingKitty = transfer
+            return
+        } else {
+            params = chunkParams
+            base64Payload = if (payloadLen > 0) String(raw, payloadOff, payloadLen, Charsets.US_ASCII) else ""
+        }
+
+        val action = params["a"]?.firstOrNull() ?: 't'
+        val imageId = params["i"]?.toIntOrNull() ?: 0
+        val imageNumber = params["I"]?.toIntOrNull() ?: 0
+        val placementId = params["p"]?.toIntOrNull() ?: 0
+
+        when (action) {
+            'q' -> return // Query (handled on PTY side by herdr-core)
+            'd' -> {
+                val dMode = params["d"]?.firstOrNull() ?: 'a'
+                imageStore.deleteKitty(
+                    modeChar = dMode,
+                    imageId = imageId,
+                    imageNumber = imageNumber,
+                    placementId = placementId,
+                    xParam = params["x"]?.toIntOrNull() ?: 0,
+                    yParam = params["y"]?.toIntOrNull() ?: 0,
+                    zParam = params["z"]?.toIntOrNull() ?: 0,
+                    usingAlt = usingAlt,
+                    screenTopAbsRow = scrolledOutTotal,
+                    screenRows = rows,
+                    curRow = curRow,
+                    curCol = curCol,
+                )
+            }
+            'p' -> {
+                val asset = imageStore.resolveKittyAsset(imageId, imageNumber) ?: return
+                placeKittyAsset(asset, params, placementId)
+            }
+            't', 'T' -> {
+                val medium = params["t"]?.firstOrNull() ?: 'd'
+                if (medium != 'd') return // Only direct inline payloads can traverse remote SSH/hc streams
+                var decoded = VtImageStore.decodeBase64Safe(base64Payload) ?: return
+                if (params["o"] == "z") {
+                    decoded = VtImageStore.inflateZlibSafe(decoded) ?: return
+                }
+                if (decoded.isEmpty() || decoded.size > VtImageStore.MAX_SINGLE_IMAGE_BYTES) return
+
+                val fmtCode = params["f"]?.toIntOrNull() ?: 32
+                val asset: VtImageAsset = when (fmtCode) {
+                    100 -> {
+                        val meta = VtImageHeaderParser.inspect(decoded)
+                        val w = meta?.widthPx ?: params["s"]?.toIntOrNull() ?: 0
+                        val h = meta?.heightPx ?: params["v"]?.toIntOrNull() ?: 0
+                        if (w <= 0 || h <= 0) return
+                        VtImageAsset(
+                            uid = VtImageStore.nextUid(),
+                            kittyId = imageId,
+                            kittyNumber = imageNumber,
+                            protocol = VtImageProtocol.KITTY,
+                            format = VtImageFormat.ENCODED,
+                            data = decoded,
+                            widthPx = w,
+                            heightPx = h,
+                            mimeHint = meta?.mime ?: "image/png",
+                        )
+                    }
+                    32, 24 -> {
+                        val w = params["s"]?.toIntOrNull() ?: 0
+                        val h = params["v"]?.toIntOrNull() ?: 0
+                        val bpp = if (fmtCode == 32) 4 else 3
+                        if (w <= 0 || h <= 0 || w.toLong() * h.toLong() * bpp > decoded.size) return
+                        VtImageAsset(
+                            uid = VtImageStore.nextUid(),
+                            kittyId = imageId,
+                            kittyNumber = imageNumber,
+                            protocol = VtImageProtocol.KITTY,
+                            format = if (fmtCode == 32) VtImageFormat.RGBA_8888 else VtImageFormat.RGB_888,
+                            data = decoded,
+                            widthPx = w,
+                            heightPx = h,
+                            mimeHint = if (fmtCode == 32) "image/rgba" else "image/rgb",
+                        )
+                    }
+                    else -> return
+                }
+
+                imageStore.putAsset(asset)
+                if (action == 'T') {
+                    placeKittyAsset(asset, params, placementId)
+                }
+            }
+        }
+    }
+
+    private fun placeKittyAsset(asset: VtImageAsset, params: Map<String, String>, placementId: Int) {
+        val isVirtual = params["U"] == "1"
+        val srcX = (params["x"]?.toIntOrNull() ?: 0).coerceIn(0, (asset.widthPx - 1).coerceAtLeast(0))
+        val srcY = (params["y"]?.toIntOrNull() ?: 0).coerceIn(0, (asset.heightPx - 1).coerceAtLeast(0))
+        val rawSrcW = (params["w"]?.toIntOrNull() ?: 0).coerceAtLeast(0)
+        val rawSrcH = (params["h"]?.toIntOrNull() ?: 0).coerceAtLeast(0)
+        val effSrcW = if (rawSrcW > 0) rawSrcW.coerceAtMost(asset.widthPx - srcX) else (asset.widthPx - srcX).coerceAtLeast(1)
+        val effSrcH = if (rawSrcH > 0) rawSrcH.coerceAtMost(asset.heightPx - srcY) else (asset.heightPx - srcY).coerceAtLeast(1)
+
+        val reqCols = params["c"]?.toIntOrNull() ?: 0
+        val reqRows = params["r"]?.toIntOrNull() ?: 0
+        val (placeCols, placeRows) = VtImageStore.computeCells(
+            srcW = effSrcW,
+            srcH = effSrcH,
+            reqCols = reqCols,
+            reqRows = reqRows,
+            cellW = cellWidthPx,
+            cellH = cellHeightPx,
+            termCols = cols,
+            termRows = rows,
+        )
+
+        val anchorAbsRow = if (usingAlt) curRow.toLong() else scrolledOutTotal + curRow
+        val startCol = curCol.coerceIn(0, (cols - 1).coerceAtLeast(0))
+        val placement = VtImagePlacement(
+            placementUid = VtImageStore.nextUid(),
+            assetUid = asset.uid,
+            kittyImageId = asset.kittyId,
+            kittyPlacementId = placementId,
+            kittyNumber = asset.kittyNumber,
+            anchorAbsRow = anchorAbsRow,
+            startCol = startCol,
+            cols = placeCols,
+            rows = placeRows,
+            cellOffsetX = (params["X"]?.toIntOrNull() ?: 0).coerceAtLeast(0),
+            cellOffsetY = (params["Y"]?.toIntOrNull() ?: 0).coerceAtLeast(0),
+            srcX = srcX,
+            srcY = srcY,
+            srcW = if (rawSrcW > 0) effSrcW else 0,
+            srcH = if (rawSrcH > 0) effSrcH else 0,
+            preserveAspectRatio = true,
+            zIndex = params["z"]?.toIntOrNull() ?: 0,
+            isVirtual = isVirtual,
+        )
+        imageStore.addPlacement(placement, usingAlt = usingAlt)
+
+        // Move cursor per Kitty spec unless virtual placement (U=1) or stationary flag (C=1)
+        if (!isVirtual && params["C"] != "1") {
+            advanceCursorAfterInlineImage(startCol = startCol, placeCols = placeCols, placeRows = placeRows)
+        }
+    }
+
+    private fun handleIterm2Osc1337(raw: ByteArray) {
+        // Format: 1337;File=<k=v;...>:<base64>
+        var colonIdx = -1
+        for (i in ITERM2_OSC_PREFIX.size until raw.size) {
+            if (raw[i] == ':'.code.toByte()) {
+                colonIdx = i
+                break
+            }
+        }
+        if (colonIdx < 0) return
+        val argsStr = String(raw, ITERM2_OSC_PREFIX.size, colonIdx - ITERM2_OSC_PREFIX.size, Charsets.UTF_8)
+        val args = HashMap<String, String>(6)
+        if (argsStr.isNotEmpty()) {
+            for (part in argsStr.split(';')) {
+                val eq = part.indexOf('=')
+                if (eq > 0) {
+                    args[part.substring(0, eq).trim()] = part.substring(eq + 1).trim()
+                }
+            }
+        }
+        if (args["inline"] != "1") return
+
+        val b64 = String(raw, colonIdx + 1, raw.size - colonIdx - 1, Charsets.US_ASCII)
+        val decoded = VtImageStore.decodeBase64Safe(b64) ?: return
+        if (decoded.isEmpty() || decoded.size > VtImageStore.MAX_SINGLE_IMAGE_BYTES) return
+        val meta = VtImageHeaderParser.inspect(decoded) ?: return
+
+        val reqCols = parseIterm2Dimension(args["width"], isWidth = true)
+        val reqRows = parseIterm2Dimension(args["height"], isWidth = false)
+        val preserveAspect = args["preserveAspectRatio"] != "0"
+        val (placeCols, placeRows) = VtImageStore.computeCells(
+            srcW = meta.widthPx,
+            srcH = meta.heightPx,
+            reqCols = reqCols,
+            reqRows = reqRows,
+            cellW = cellWidthPx,
+            cellH = cellHeightPx,
+            termCols = cols,
+            termRows = rows,
+        )
+        val fileName = args["name"]?.takeIf { it.isNotBlank() }?.let { rawName ->
+            VtImageStore.decodeBase64Safe(rawName)?.toString(Charsets.UTF_8)?.take(120)
+        }
+        val asset = VtImageAsset(
+            uid = VtImageStore.nextUid(),
+            kittyId = 0,
+            kittyNumber = 0,
+            protocol = VtImageProtocol.ITERM2,
+            format = VtImageFormat.ENCODED,
+            data = decoded,
+            widthPx = meta.widthPx,
+            heightPx = meta.heightPx,
+            fileName = fileName,
+            mimeHint = meta.mime,
+        )
+        imageStore.putAsset(asset)
+
+        val startCol = curCol.coerceIn(0, (cols - 1).coerceAtLeast(0))
+        val anchorAbsRow = if (usingAlt) curRow.toLong() else scrolledOutTotal + curRow
+        imageStore.addPlacement(
+            VtImagePlacement(
+                placementUid = VtImageStore.nextUid(),
+                assetUid = asset.uid,
+                anchorAbsRow = anchorAbsRow,
+                startCol = startCol,
+                cols = placeCols,
+                rows = placeRows,
+                preserveAspectRatio = preserveAspect,
+            ),
+            usingAlt = usingAlt,
+        )
+        advanceCursorAfterInlineImage(startCol = startCol, placeCols = placeCols, placeRows = placeRows)
+    }
+
+    private fun handleSixelGraphics(paramsStr: String, raw: ByteArray) {
+        val decoded = VtSixelDecoder.decode(paramsStr, raw) ?: return
+        val asset = VtImageAsset(
+            uid = VtImageStore.nextUid(),
+            kittyId = 0,
+            kittyNumber = 0,
+            protocol = VtImageProtocol.SIXEL,
+            format = VtImageFormat.RGBA_8888,
+            data = decoded.rgbaBytes,
+            widthPx = decoded.widthPx,
+            heightPx = decoded.heightPx,
+            mimeHint = "image/rgba",
+        )
+        imageStore.putAsset(asset)
+
+        val (placeCols, placeRows) = VtImageStore.computeCells(
+            srcW = decoded.widthPx,
+            srcH = decoded.heightPx,
+            reqCols = 0,
+            reqRows = 0,
+            cellW = cellWidthPx,
+            cellH = cellHeightPx,
+            termCols = cols,
+            termRows = rows,
+        )
+        val startCol = curCol.coerceIn(0, (cols - 1).coerceAtLeast(0))
+        val anchorAbsRow = if (usingAlt) curRow.toLong() else scrolledOutTotal + curRow
+        imageStore.addPlacement(
+            VtImagePlacement(
+                placementUid = VtImageStore.nextUid(),
+                assetUid = asset.uid,
+                anchorAbsRow = anchorAbsRow,
+                startCol = startCol,
+                cols = placeCols,
+                rows = placeRows,
+                preserveAspectRatio = true,
+            ),
+            usingAlt = usingAlt,
+        )
+        // Standard Sixel cursor advance: move cursor to column 0 on the row below the graphic
+        pendingWrap = false
+        for (i in 0 until placeRows) lineFeed()
+        curCol = 0
+    }
+
+    private fun advanceCursorAfterInlineImage(startCol: Int, placeCols: Int, placeRows: Int) {
+        pendingWrap = false
+        val down = (placeRows - 1).coerceAtLeast(0)
+        for (i in 0 until down) lineFeed()
+        val nextCol = startCol + placeCols
+        if (nextCol >= cols) {
+            curCol = (cols - 1).coerceAtLeast(0)
+            pendingWrap = true
+        } else {
+            curCol = nextCol
+        }
+    }
+
+    private fun parseKittyParams(ctrl: String): Map<String, String> {
+        if (ctrl.isEmpty()) return emptyMap()
+        val out = LinkedHashMap<String, String>(8)
+        var start = 0
+        val len = ctrl.length
+        while (start < len) {
+            var end = ctrl.indexOf(',', start)
+            if (end < 0) end = len
+            val eq = ctrl.indexOf('=', start)
+            if (eq in (start + 1) until end) {
+                out[ctrl.substring(start, eq)] = ctrl.substring(eq + 1, end)
+            }
+            start = end + 1
+        }
+        return out
+    }
+
+    private fun parseIterm2Dimension(raw: String?, isWidth: Boolean): Int {
+        val s = raw?.trim()?.lowercase().orEmpty()
+        if (s.isEmpty() || s == "auto") return 0
+        return when {
+            s.endsWith("px") -> {
+                val px = s.removeSuffix("px").toDoubleOrNull() ?: return 0
+                val unit = (if (isWidth) cellWidthPx else cellHeightPx).coerceAtLeast(4)
+                ceil(px / unit).toInt().coerceAtLeast(1)
+            }
+            s.endsWith("%") -> {
+                val pct = s.removeSuffix("%").toDoubleOrNull() ?: return 0
+                val span = if (isWidth) cols else rows
+                (span * pct / 100.0).roundToInt().coerceAtLeast(1)
+            }
+            else -> s.toIntOrNull()?.coerceAtLeast(0) ?: 0
+        }
+    }
+
     private fun putCodePoint(cp: Int) {
         val w = CharWidth.wcwidth(cp)
-        if (w == 0) return
+        if (w == 0) {
+            val dIdx = VtKittyDiacritics.indexOf(cp)
+            if (dIdx >= 0 && lastPlaceholderRow == curRow && lastPlaceholderCol in 0 until cols) {
+                val row = grid[lastPlaceholderRow]
+                if (row.codepoints[lastPlaceholderCol] == VtKittyDiacritics.PLACEHOLDER_CP) {
+                    val cur = row.kittyPlaceholderAt(lastPlaceholderCol)
+                    val cnt = VtKittyDiacritics.unpackCount(cur)
+                    if (cnt < 3) {
+                        var pRow = VtKittyDiacritics.unpackRow(cur)
+                        var pCol = VtKittyDiacritics.unpackCol(cur)
+                        var pMsb = VtKittyDiacritics.unpackMsb(cur)
+                        when (cnt) {
+                            0 -> pRow = dIdx
+                            1 -> pCol = dIdx
+                            2 -> pMsb = dIdx
+                        }
+                        row.setKittyPlaceholder(
+                            lastPlaceholderCol,
+                            VtKittyDiacritics.pack(pRow, pCol, pMsb, cnt + 1),
+                            row.underlineColorAt(lastPlaceholderCol),
+                        )
+                    }
+                }
+            }
+            return
+        }
 
         if (pendingWrap) {
             if (autoWrapMode) {
@@ -947,6 +1735,7 @@ class VtEmulator(
         }
 
         val row = grid[curRow]
+        val writtenCol = curCol
         // Clear orphaned half if overwriting a previous wide char
         if ((row.attrs[curCol] and CellAttr.WIDE_CONT) != 0 && curCol > 0) {
             row.setCell(curCol - 1, ' '.code, curFg, curBg, 0)
@@ -956,6 +1745,8 @@ class VtEmulator(
         }
 
         if (w == 2) {
+            lastPlaceholderRow = -1
+            lastPlaceholderCol = -1
             row.setCell(curCol, cp, curFg, curBg, curAttrs or CellAttr.WIDE, curLinkId)
             if (curCol + 1 < cols) {
                 if ((row.attrs[curCol + 1] and CellAttr.WIDE) != 0 && curCol + 2 < cols) {
@@ -971,6 +1762,23 @@ class VtEmulator(
             }
         } else {
             row.setCell(curCol, cp, curFg, curBg, curAttrs, curLinkId)
+            if (cp == VtKittyDiacritics.PLACEHOLDER_CP) {
+                row.setKittyPlaceholder(
+                    writtenCol,
+                    VtKittyDiacritics.pack(
+                        VtKittyDiacritics.UNSPECIFIED_COORD,
+                        VtKittyDiacritics.UNSPECIFIED_COORD,
+                        0,
+                        0,
+                    ),
+                    curUnderlineColor,
+                )
+                lastPlaceholderRow = curRow
+                lastPlaceholderCol = writtenCol
+            } else {
+                lastPlaceholderRow = -1
+                lastPlaceholderCol = -1
+            }
             if (curCol + 1 >= cols) {
                 pendingWrap = true
             } else {
@@ -1003,6 +1811,11 @@ class VtEmulator(
         val recordScrollback = !usingAlt && scrollTop == 0 && scrollBottom == rows - 1
         if (recordScrollback) {
             for (i in 0 until n) pushScrollback(g[i].copyOf())
+            scrolledOutTotal += n
+            imageStore.pruneMainBefore(scrolledOutTotal - sbCount)
+        } else {
+            val base = if (usingAlt) 0L else scrolledOutTotal
+            imageStore.shiftPlacementsInRegion(usingAlt, base + scrollTop, base + scrollBottom, -n)
         }
         for (r in scrollTop..(scrollBottom - n)) {
             g[r] = g[r + n]
@@ -1015,6 +1828,8 @@ class VtEmulator(
     private fun scrollDown(lines: Int) {
         val n = lines.coerceAtLeast(1).coerceAtMost(scrollBottom - scrollTop + 1)
         val g = grid
+        val base = if (usingAlt) 0L else scrolledOutTotal
+        imageStore.shiftPlacementsInRegion(usingAlt, base + scrollTop, base + scrollBottom, n)
         for (r in scrollBottom downTo (scrollTop + n)) {
             g[r] = g[r - n]
         }
@@ -1126,7 +1941,11 @@ class VtEmulator(
             }
             2, 3 -> {
                 for (r in 0 until rows) g[r].clear(fillBg = curBg)
-                if (mode == 3 && !usingAlt) clearScrollback()
+                imageStore.clearVisiblePlacements(usingAlt = usingAlt, screenTopAbsRow = scrolledOutTotal)
+                if (mode == 3 && !usingAlt) {
+                    clearScrollback()
+                    imageStore.mainPlacements.clear()
+                }
             }
         }
     }
@@ -1158,6 +1977,7 @@ class VtEmulator(
                         savedMainCol = curCol
                     }
                     usingAlt = true
+                    imageStore.altPlacements.clear()
                     for (r in 0 until rows) altGrid[r].clear()
                     curRow = 0
                     curCol = 0
@@ -1166,6 +1986,7 @@ class VtEmulator(
                     pendingWrap = false
                 } else if (!enable && usingAlt) {
                     usingAlt = false
+                    imageStore.altPlacements.clear()
                     if (mode == 1049) {
                         curRow = savedMainRow.coerceIn(0, rows - 1)
                         curCol = savedMainCol.coerceIn(0, cols - 1)
@@ -1183,15 +2004,48 @@ class VtEmulator(
         if (raw.isEmpty()) {
             curFg = TerminalPalette.COLOR_DEFAULT
             curBg = TerminalPalette.COLOR_DEFAULT
+            curUnderlineColor = TerminalPalette.COLOR_DEFAULT
             curAttrs = 0
             return
         }
-        // Normalize colon sub-params (e.g., 38:2::r:g:b) alongside standard semicolon params
-        val tokens = raw.split(';', ':').map { it.toIntOrNull() ?: 0 }
+        val segments = raw.split(';')
         var i = 0
-        while (i < tokens.size) {
-            when (val code = tokens[i]) {
-                0 -> { curFg = TerminalPalette.COLOR_DEFAULT; curBg = TerminalPalette.COLOR_DEFAULT; curAttrs = 0 }
+        while (i < segments.size) {
+            val seg = segments[i]
+            if (seg.contains(':')) {
+                val sub = seg.split(':')
+                val code = sub[0].toIntOrNull() ?: 0
+                if (code == 38 || code == 48 || code == 58) {
+                    val mode = sub.getOrNull(1)?.toIntOrNull()
+                    if (mode == 5 && sub.size >= 3) {
+                        val idx = (sub[2].toIntOrNull() ?: 0).coerceIn(0, 255)
+                        assignExtendedColor(code, idx)
+                    } else if (mode == 2) {
+                        // ITU T.416 allows optional colorspace sub-param: `38:2:cs:r:g:b` OR `38:2:r:g:b`
+                        val offset = if (sub.size >= 6) 3 else 2
+                        if (sub.size >= offset + 3) {
+                            val rgb = TerminalPalette.packRgb(
+                                sub[offset].toIntOrNull() ?: 0,
+                                sub[offset + 1].toIntOrNull() ?: 0,
+                                sub[offset + 2].toIntOrNull() ?: 0,
+                            )
+                            assignExtendedColor(code, rgb)
+                        }
+                    }
+                } else if (code == 4) {
+                    val style = sub.getOrNull(1)?.toIntOrNull() ?: 1
+                    curAttrs = if (style == 0) curAttrs and CellAttr.UNDERLINE.inv() else curAttrs or CellAttr.UNDERLINE
+                }
+                i++
+                continue
+            }
+            when (val code = seg.toIntOrNull() ?: 0) {
+                0 -> {
+                    curFg = TerminalPalette.COLOR_DEFAULT
+                    curBg = TerminalPalette.COLOR_DEFAULT
+                    curUnderlineColor = TerminalPalette.COLOR_DEFAULT
+                    curAttrs = 0
+                }
                 1 -> curAttrs = curAttrs or CellAttr.BOLD
                 2 -> curAttrs = curAttrs or CellAttr.DIM
                 3 -> curAttrs = curAttrs or CellAttr.ITALIC
@@ -1207,23 +2061,35 @@ class VtEmulator(
                 39 -> curFg = TerminalPalette.COLOR_DEFAULT
                 in 40..47 -> curBg = code - 40
                 49 -> curBg = TerminalPalette.COLOR_DEFAULT
+                59 -> curUnderlineColor = TerminalPalette.COLOR_DEFAULT
                 in 90..97 -> curFg = code - 90 + 8
                 in 100..107 -> curBg = code - 100 + 8
-                38, 48 -> {
-                    val isFg = code == 38
-                    val mode = tokens.getOrNull(i + 1)
-                    if (mode == 5 && i + 2 < tokens.size) {
-                        val idx = tokens[i + 2].coerceIn(0, 255)
-                        if (isFg) curFg = idx else curBg = idx
+                38, 48, 58 -> {
+                    val mode = segments.getOrNull(i + 1)?.toIntOrNull()
+                    if (mode == 5 && i + 2 < segments.size) {
+                        val idx = (segments[i + 2].toIntOrNull() ?: 0).coerceIn(0, 255)
+                        assignExtendedColor(code, idx)
                         i += 2
-                    } else if (mode == 2 && i + 4 < tokens.size) {
-                        val rgb = TerminalPalette.packRgb(tokens[i + 2], tokens[i + 3], tokens[i + 4])
-                        if (isFg) curFg = rgb else curBg = rgb
+                    } else if (mode == 2 && i + 4 < segments.size) {
+                        val rgb = TerminalPalette.packRgb(
+                            segments[i + 2].toIntOrNull() ?: 0,
+                            segments[i + 3].toIntOrNull() ?: 0,
+                            segments[i + 4].toIntOrNull() ?: 0,
+                        )
+                        assignExtendedColor(code, rgb)
                         i += 4
                     }
                 }
             }
             i++
+        }
+    }
+
+    private fun assignExtendedColor(sgrCode: Int, value: Int) {
+        when (sgrCode) {
+            38 -> curFg = value
+            48 -> curBg = value
+            58 -> curUnderlineColor = value
         }
     }
 
@@ -1234,8 +2100,11 @@ class VtEmulator(
     private fun softResetInternal() {
         curFg = TerminalPalette.COLOR_DEFAULT
         curBg = TerminalPalette.COLOR_DEFAULT
+        curUnderlineColor = TerminalPalette.COLOR_DEFAULT
         curAttrs = 0
         curLinkId = 0
+        lastPlaceholderRow = -1
+        lastPlaceholderCol = -1
         cursorVisible = true
         appCursorMode = false
         bracketedPasteMode = false
@@ -1253,6 +2122,15 @@ class VtEmulator(
         softResetInternal()
         hyperlinkList.clear()
         hyperlinkIndex.clear()
+        imageStore.clearAll()
+        scrolledOutTotal = 0L
+        oscLargeBuf = null
+        oscOverflowed = false
+        apcBuf = null
+        apcOverflowed = false
+        dcsParams.setLength(0)
+        dcsBuf = null
+        dcsOverflowed = false
         clearScrollback()
         for (r in 0 until rows) {
             mainGrid[r].clear()
@@ -1278,5 +2156,6 @@ class VtEmulator(
             CellAttr.UNDERLINE or CellAttr.INVERSE or CellAttr.STRIKE
         const val MAX_HYPERLINKS = 4096
         const val MAX_HYPERLINK_LENGTH = 2048
+        private val ITERM2_OSC_PREFIX = "1337;File=".toByteArray(Charsets.US_ASCII)
     }
 }

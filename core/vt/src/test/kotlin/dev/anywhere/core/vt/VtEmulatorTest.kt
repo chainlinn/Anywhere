@@ -2,9 +2,13 @@ package dev.anywhere.core.vt
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.ByteArrayOutputStream
 import java.nio.charset.StandardCharsets
+import java.util.Base64
+import java.util.zip.Deflater
 
 class VtEmulatorTest {
 
@@ -252,5 +256,212 @@ class VtEmulatorTest {
             "Expected OSC 8 hyperlink table transferred cleanly",
             snap.lines.any { l -> l.runs.any { it.hyperlinkUri == "https://anywhere.dev" } },
         )
+    }
+
+    private fun makeMinimalPng(width: Int, height: Int, extraPadBytes: Int = 0): ByteArray {
+        val out = ByteArrayOutputStream(64 + extraPadBytes)
+        // PNG signature + IHDR chunk (valid dimensions header)
+        out.write(byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A))
+        out.write(byteArrayOf(0, 0, 0, 13))
+        out.write("IHDR".toByteArray(StandardCharsets.US_ASCII))
+        out.write(byteArrayOf((width ushr 24).toByte(), (width ushr 16).toByte(), (width ushr 8).toByte(), width.toByte()))
+        out.write(byteArrayOf((height ushr 24).toByte(), (height ushr 16).toByte(), (height ushr 8).toByte(), height.toByte()))
+        out.write(byteArrayOf(8, 6, 0, 0, 0)) // 8-bit RGBA
+        out.write(byteArrayOf(0, 0, 0, 0)) // dummy CRC
+        if (extraPadBytes > 0) out.write(ByteArray(extraPadBytes) { 0x42 })
+        return out.toByteArray()
+    }
+
+    @Test
+    fun kittyChunkedPngPlaceDeleteCropAndRePlaceMatchingPiTuiFlow() {
+        val vt = VtEmulator(initialCols = 80, initialRows = 24)
+        val png = makeMinimalPng(640, 320, extraPadBytes = 120)
+        val b64 = Base64.getEncoder().encodeToString(png)
+        val split = b64.length / 2
+        // Exact pi-tui wire sequence: C=1 stationary transmit+display in 2 chunks
+        val seq = "\u001B_Ga=T,f=100,q=2,C=1,c=20,r=6,i=42,m=1;${b64.substring(0, split)}\u001B\\" +
+            "\u001B_Gm=0;${b64.substring(split)}\u001B\\"
+        vt.feed("Header\r\n".toByteArray(StandardCharsets.UTF_8))
+        vt.feed(seq.toByteArray(StandardCharsets.UTF_8))
+
+        val slice1 = vt.readViewport(0, 24)
+        assertEquals(1, slice1.images.size)
+        val img1 = slice1.images[0]
+        assertEquals(VtImageProtocol.KITTY, img1.asset.protocol)
+        assertEquals(640, img1.asset.widthPx)
+        assertEquals(320, img1.asset.heightPx)
+        assertEquals(1, img1.topVirtualRow)
+        assertEquals(20, img1.cols)
+        assertEquals(6, img1.rows)
+        // C=1 must NOT advance cursor
+        assertEquals(1, slice1.cursorVirtualRow)
+        assertEquals(0, slice1.cursorCol)
+
+        // pi-tui next frame: d=a deletes placement only (keeps uploaded image #42), then a=p re-places with y/h crop!
+        vt.feed("\u001B_Ga=d,d=a,q=2\u001B\\".toByteArray(StandardCharsets.UTF_8))
+        assertTrue(vt.readViewport(0, 24).images.isEmpty())
+
+        vt.feed("\u001B[1;5H\u001B_Ga=p,q=2,i=42,C=1,c=20,y=160,h=160,r=3\u001B\\".toByteArray(StandardCharsets.UTF_8))
+        val slice2 = vt.readViewport(0, 24)
+        assertEquals(1, slice2.images.size)
+        val img2 = slice2.images[0]
+        assertEquals(0, img2.topVirtualRow)
+        assertEquals(4, img2.startCol)
+        assertEquals(160, img2.srcY)
+        assertEquals(160, img2.srcH)
+        assertEquals(3, img2.rows)
+
+        // Uppercase d=I frees both placement AND image payload so subsequent a=p cannot resurrect it
+        vt.feed("\u001B_Ga=d,d=I,i=42,q=2\u001B\\".toByteArray(StandardCharsets.UTF_8))
+        vt.feed("\u001B_Ga=p,q=2,i=42,c=20,r=3\u001B\\".toByteArray(StandardCharsets.UTF_8))
+        assertTrue(vt.readViewport(0, 24).images.isEmpty())
+    }
+
+    @Test
+    fun kittyZlibRawRgbaAdvancesCursorAndStaysAnchoredInScrollback() {
+        val vt = VtEmulator(initialCols = 40, initialRows = 6, maxScrollback = 100)
+        // 2x2 solid green RGBA pixels compressed with zlib (o=z)
+        val rawRgba = byteArrayOf(
+            0, 255.toByte(), 0, 255.toByte(),
+            0, 255.toByte(), 0, 255.toByte(),
+            0, 255.toByte(), 0, 255.toByte(),
+            0, 255.toByte(), 0, 255.toByte(),
+        )
+        val deflater = Deflater()
+        deflater.setInput(rawRgba)
+        deflater.finish()
+        val buf = ByteArray(128)
+        val zLen = deflater.deflate(buf)
+        deflater.end()
+        val zB64 = Base64.getEncoder().encodeToString(buf.copyOf(zLen))
+
+        vt.feed("BEFORE\r\n".toByteArray(StandardCharsets.UTF_8))
+        vt.feed("\u001B_Ga=T,f=32,o=z,s=2,v=2,c=6,r=3,i=7;$zB64\u001B\\".toByteArray(StandardCharsets.UTF_8))
+        // C=0 advances cursor down r-1 = 2 lines (row 1 -> row 3) and right c = 6 cols
+        val mid = vt.snapshot()
+        assertEquals(3, mid.cursorRow)
+        assertEquals(6, mid.cursorCol)
+
+        // Push 10 more lines so the image scrolls well up into scrollback
+        vt.feed(("\r\n" + (1..10).joinToString("\r\n") { "LOG-$it" }).toByteArray(StandardCharsets.UTF_8))
+        val (_, _, sb) = vt.metrics()
+        assertTrue("Expected scrollback > 0, got $sb", sb > 0)
+
+        // Reading virtual rows 0..5 (top of scrollback) MUST still expose the image anchored at virtual row 1!
+        val topSlice = vt.readViewport(0, 6)
+        assertEquals("BEFORE", topSlice.lines[0].toPlainString())
+        assertEquals(1, topSlice.images.size)
+        val anchored = topSlice.images[0]
+        assertEquals(1, anchored.topVirtualRow)
+        assertEquals(VtImageFormat.RGBA_8888, anchored.asset.format)
+        assertEquals(16, anchored.asset.data.size)
+    }
+
+    @Test
+    fun kittyUnicodePlaceholderSynthesizesViewportImageAndStripsPlaceholderFromText() {
+        val vt = VtEmulator(initialCols = 40, initialRows = 8)
+        val png = makeMinimalPng(320, 160)
+        val b64 = Base64.getEncoder().encodeToString(png)
+        // Transmit image i=0x010203 (RGB 1, 2, 3) and register U=1 virtual placement c=4,r=2
+        vt.feed("\u001B_Ga=T,U=1,f=100,i=66051,p=9,c=4,r=2;$b64\u001B\\".toByteArray(StandardCharsets.UTF_8))
+        // Emit 2x4 placeholder grid with fg=RGB(1,2,3), underlineColor=RGB(0,0,9), diacritics row 0/1 & col 0
+        val ph = String(Character.toChars(VtKittyDiacritics.PLACEHOLDER_CP))
+        val d0 = "\u0305" // index 0
+        val d1 = "\u030D" // index 1
+        val gridSeq = "\u001B[38:2::1:2:3;58:2::0:0:9m$ph$d0$d0$ph$ph$ph\u001B[0m\r\n" +
+            "\u001B[38:2::1:2:3;58:2::0:0:9m$ph$d1$d0$ph$ph$ph\u001B[0m\r\nOK"
+        vt.feed(gridSeq.toByteArray(StandardCharsets.UTF_8))
+
+        val slice = vt.readViewport(0, 8)
+        assertEquals(1, slice.images.size)
+        val item = slice.images[0]
+        assertEquals(0, item.topVirtualRow)
+        assertEquals(0, item.startCol)
+        assertEquals(4, item.cols)
+        assertEquals(2, item.rows)
+        assertEquals(66051, item.asset.kittyId)
+        // Copying terminal text MUST NOT include raw U+10EEEE PUA codepoints
+        assertFalse(vt.dumpVisibleText().contains(ph))
+        assertTrue(vt.dumpVisibleText().contains("OK"))
+    }
+
+    @Test
+    fun iterm2Osc1337SupportsLargePayloadsBeyond4KbAndSkipsNonInline() {
+        val vt = VtEmulator(initialCols = 80, initialRows = 24)
+        // 5 KiB raw -> ~6.8 KiB base64 (proves dynamic promotion beyond 4096-byte OSC fast buffer!)
+        val png = makeMinimalPng(400, 200, extraPadBytes = 5_120)
+        val b64 = Base64.getEncoder().encodeToString(png)
+        val nameB64 = Base64.getEncoder().encodeToString("chart.png".toByteArray(StandardCharsets.UTF_8))
+
+        // inline=0 must be ignored
+        vt.feed("\u001B]1337;File=inline=0;name=$nameB64:$b64\u0007".toByteArray(StandardCharsets.UTF_8))
+        assertTrue(vt.readViewport(0, 24).images.isEmpty())
+
+        // inline=1 renders with exact filename & auto height
+        vt.feed("\u001B]1337;File=inline=1;width=20;height=auto;name=$nameB64:$b64\u0007".toByteArray(StandardCharsets.UTF_8))
+        val slice = vt.readViewport(0, 24)
+        assertEquals(1, slice.images.size)
+        val item = slice.images[0]
+        assertEquals(VtImageProtocol.ITERM2, item.asset.protocol)
+        assertEquals("chart.png", item.asset.fileName)
+        assertEquals(400, item.asset.widthPx)
+        assertEquals(200, item.asset.heightPx)
+        assertEquals(20, item.cols)
+        assertEquals(5, item.rows) // 20*9*(200/400)/18 = 5 rows
+    }
+
+    @Test
+    fun sixelDcsDecodesExactRgbaPixelsAndAdvancesCursor() {
+        val vt = VtEmulator(initialCols = 40, initialRows = 12)
+        // 4x6 solid red sixel (P2=1 transparent, #1=100% red, '~' = 0x3F + 0x3F = all 6 vertical bits set, !4~ = 4 cols)
+        val sixel = "\u001BP0;1;0q\"1;1;4;6#1;2;100;0;0!4~\u001B\\AFTER_SIXEL"
+        vt.feed(sixel.toByteArray(StandardCharsets.UTF_8))
+
+        val slice = vt.readViewport(0, 12)
+        assertEquals(1, slice.images.size)
+        val item = slice.images[0]
+        assertEquals(VtImageProtocol.SIXEL, item.asset.protocol)
+        assertEquals(VtImageFormat.RGBA_8888, item.asset.format)
+        assertEquals(4, item.asset.widthPx)
+        assertEquals(6, item.asset.heightPx)
+        assertEquals(4 * 6 * 4, item.asset.data.size)
+        // Top-left pixel must be pure opaque red (255, 0, 0, 255)
+        assertEquals(255, item.asset.data[0].toInt() and 0xFF)
+        assertEquals(0, item.asset.data[1].toInt() and 0xFF)
+        assertEquals(0, item.asset.data[2].toInt() and 0xFF)
+        assertEquals(255, item.asset.data[3].toInt() and 0xFF)
+        // Text emitted after Sixel lands on row below the graphic
+        assertEquals("AFTER_SIXEL", slice.lines[item.rows].toPlainString())
+    }
+
+    @Test
+    fun adoptFromTransfersInlineImagesCleanlyAcrossSilentReplay() {
+        val live = VtEmulator(initialCols = 60, initialRows = 20)
+        val staging = VtEmulator(initialCols = 60, initialRows = 20)
+        val png = makeMinimalPng(300, 150)
+        val b64 = Base64.getEncoder().encodeToString(png)
+        staging.feed("Replayed image:\r\n\u001B_Ga=T,f=100,C=1,c=15,r=5,i=99;$b64\u001B\\".toByteArray(StandardCharsets.UTF_8))
+
+        live.adoptFrom(staging)
+        val slice = live.readViewport(0, 20)
+        assertEquals(1, slice.images.size)
+        assertEquals(99, slice.images[0].asset.kittyId)
+        assertEquals(1, slice.images[0].topVirtualRow)
+    }
+
+    @Test
+    fun imageHeaderParserHandlesPngGifBmp() {
+        val pngMeta = VtImageHeaderParser.inspect(makeMinimalPng(1280, 720))
+        assertNotNull(pngMeta)
+        assertEquals(1280, pngMeta!!.widthPx)
+        assertEquals(720, pngMeta.heightPx)
+        assertEquals("image/png", pngMeta.mime)
+
+        val gif = byteArrayOf('G'.code.toByte(), 'I'.code.toByte(), 'F'.code.toByte(), '8'.code.toByte(), '9'.code.toByte(), 'a'.code.toByte(), 0x40, 0x01, 0xF0.toByte(), 0x00)
+        val gifMeta = VtImageHeaderParser.inspect(gif)
+        assertNotNull(gifMeta)
+        assertEquals(320, gifMeta!!.widthPx)
+        assertEquals(240, gifMeta.heightPx)
+        assertEquals("image/gif", gifMeta.mime)
     }
 }

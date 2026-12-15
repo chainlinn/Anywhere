@@ -132,6 +132,10 @@ class AnywhereRepository(private val appContext: Context) {
     private var activeAttachDesiredCols: Int = 60
     @Volatile
     private var activeAttachDesiredRows: Int = 28
+    @Volatile
+    private var activeCellWidthPx: Int = 9
+    @Volatile
+    private var activeCellHeightPx: Int = 18
 
     // Lightweight 2-slot LRU cache of recently detached terminal emulators so back-and-forth
     // peeking on weak networks paints in 0ms and reattaches with a compact 400-line delta replay.
@@ -1435,6 +1439,8 @@ class AnywhereRepository(private val appContext: Context) {
                     fg = if (dark) "#dce0e6" else "#3d4652",
                     bg = if (dark) "#111317" else "#fbf8f2",
                     cursor = if (dark) "#d8dfec" else "#2f8fa6",
+                    cellWidthPx = activeCellWidthPx,
+                    cellHeightPx = activeCellHeightPx,
                 )
                 val attached = client.attachTerminal(
                     address = address,
@@ -1463,7 +1469,9 @@ class AnywhereRepository(private val appContext: Context) {
                 } else {
                     reqRows.coerceIn(12, 120)
                 }
-                val staging = VtEmulator(initialCols = stageCols, initialRows = stageRows)
+                val staging = VtEmulator(initialCols = stageCols, initialRows = stageRows).apply {
+                    setCellPixelSize(activeCellWidthPx, activeCellHeightPx)
+                }
 
                 _state.update { s ->
                     val cur = s.activeTerminal
@@ -1672,6 +1680,31 @@ class AnywhereRepository(private val appContext: Context) {
                 }
             }
         }
+    }
+
+    fun updateTerminalCellMetrics(cellWidthPx: Int, cellHeightPx: Int) {
+        val cw = cellWidthPx.coerceIn(5, 48)
+        val ch = cellHeightPx.coerceIn(10, 96)
+        val changed = cw != activeCellWidthPx || ch != activeCellHeightPx
+        activeCellWidthPx = cw
+        activeCellHeightPx = ch
+        val act = _state.value.activeTerminal ?: return
+        act.emulator.setCellPixelSize(cw, ch)
+        if (!changed || !act.fitPhoneMode) return
+        val chId = activeAttachChannel ?: return
+        val client = activeAttachClient ?: return
+        if (client.isClosed) return
+        val dark = _state.value.darkTheme
+        client.sendFacts(
+            chId,
+            DisplayFacts(
+                fg = if (dark) "#dce0e6" else "#3d4652",
+                bg = if (dark) "#111317" else "#fbf8f2",
+                cursor = if (dark) "#d8dfec" else "#2f8fa6",
+                cellWidthPx = cw,
+                cellHeightPx = ch,
+            ),
+        )
     }
 
     fun resizeActiveTerminal(cols: Int, rows: Int) {

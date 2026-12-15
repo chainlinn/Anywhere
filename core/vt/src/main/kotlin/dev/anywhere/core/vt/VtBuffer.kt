@@ -28,9 +28,30 @@ class VtRow(cols: Int) {
     /** Lazily allocated per-cell OSC 8 hyperlink ID (`0` = none). Remains null on rows with no links (0 bytes overhead). */
     var linkIds: IntArray? = null
         private set
+    /** Lazily allocated per-cell Kitty `U+10EEEE` Unicode placeholder coordinates (0 bytes overhead on normal rows). */
+    var kittyPlaceholders: LongArray? = null
+        private set
+    /** Lazily allocated per-cell underline color for Kitty `U=1` placement IDs (`COLOR_DEFAULT` when null). */
+    var underlineColors: IntArray? = null
+        private set
     var wrapped: Boolean = false
 
     fun linkIdAt(col: Int): Int = if (col in 0 until cols) (linkIds?.get(col) ?: 0) else 0
+    fun kittyPlaceholderAt(col: Int): Long = if (col in 0 until cols) (kittyPlaceholders?.get(col) ?: 0L) else 0L
+    fun underlineColorAt(col: Int): Int =
+        if (col in 0 until cols) (underlineColors?.get(col) ?: TerminalPalette.COLOR_DEFAULT) else TerminalPalette.COLOR_DEFAULT
+
+    fun setKittyPlaceholder(col: Int, packed: Long, underlineColor: Int = TerminalPalette.COLOR_DEFAULT) {
+        if (col !in 0 until cols) return
+        val kp = kittyPlaceholders ?: LongArray(cols).also { kittyPlaceholders = it }
+        kp[col] = packed
+        if (underlineColor != TerminalPalette.COLOR_DEFAULT) {
+            val uc = underlineColors ?: IntArray(cols) { TerminalPalette.COLOR_DEFAULT }.also { underlineColors = it }
+            uc[col] = underlineColor
+        } else {
+            underlineColors?.set(col, TerminalPalette.COLOR_DEFAULT)
+        }
+    }
 
     fun clear(fromCol: Int = 0, toColExclusive: Int = cols, fillBg: Int = TerminalPalette.COLOR_DEFAULT) {
         val s = fromCol.coerceIn(0, cols)
@@ -44,9 +65,17 @@ class VtRow(cols: Int) {
         if (s == 0 && e == cols) {
             wrapped = false
             linkIds = null
+            kittyPlaceholders = null
+            underlineColors = null
         } else {
             linkIds?.let { links ->
                 for (i in s until e) links[i] = 0
+            }
+            kittyPlaceholders?.let { kp ->
+                for (i in s until e) kp[i] = 0L
+            }
+            underlineColors?.let { uc ->
+                for (i in s until e) uc[i] = TerminalPalette.COLOR_DEFAULT
             }
         }
     }
@@ -63,18 +92,26 @@ class VtRow(cols: Int) {
         } else {
             linkIds?.set(col, 0)
         }
+        if (cp != VtKittyDiacritics.PLACEHOLDER_CP) {
+            kittyPlaceholders?.set(col, 0L)
+            underlineColors?.set(col, TerminalPalette.COLOR_DEFAULT)
+        }
     }
 
     fun insertChars(at: Int, count: Int, fillBg: Int) {
         if (at !in 0 until cols || count <= 0) return
         val n = count.coerceAtMost(cols - at)
         val links = linkIds
+        val kp = kittyPlaceholders
+        val uc = underlineColors
         for (i in cols - 1 downTo at + n) {
             codepoints[i] = codepoints[i - n]
             fg[i] = fg[i - n]
             bg[i] = bg[i - n]
             attrs[i] = attrs[i - n]
             if (links != null) links[i] = links[i - n]
+            if (kp != null) kp[i] = kp[i - n]
+            if (uc != null) uc[i] = uc[i - n]
         }
         clear(at, at + n, fillBg)
     }
@@ -83,12 +120,16 @@ class VtRow(cols: Int) {
         if (at !in 0 until cols || count <= 0) return
         val n = count.coerceAtMost(cols - at)
         val links = linkIds
+        val kp = kittyPlaceholders
+        val uc = underlineColors
         for (i in at until cols - n) {
             codepoints[i] = codepoints[i + n]
             fg[i] = fg[i + n]
             bg[i] = bg[i + n]
             attrs[i] = attrs[i + n]
             if (links != null) links[i] = links[i + n]
+            if (kp != null) kp[i] = kp[i + n]
+            if (uc != null) uc[i] = uc[i + n]
         }
         clear(cols - n, cols, fillBg)
     }
@@ -103,6 +144,12 @@ class VtRow(cols: Int) {
         linkIds?.let { oldLinks ->
             linkIds = IntArray(newCols) { if (it < copyLen) oldLinks[it] else 0 }
         }
+        kittyPlaceholders?.let { oldKp ->
+            kittyPlaceholders = LongArray(newCols) { if (it < copyLen) oldKp[it] else 0L }
+        }
+        underlineColors?.let { oldUc ->
+            underlineColors = IntArray(newCols) { if (it < copyLen) oldUc[it] else TerminalPalette.COLOR_DEFAULT }
+        }
         cols = newCols
     }
 
@@ -112,6 +159,8 @@ class VtRow(cols: Int) {
         System.arraycopy(bg, 0, dst.bg, 0, cols)
         System.arraycopy(attrs, 0, dst.attrs, 0, cols)
         linkIds?.let { srcLinks -> dst.linkIds = srcLinks.copyOf() }
+        kittyPlaceholders?.let { srcKp -> dst.kittyPlaceholders = srcKp.copyOf() }
+        underlineColors?.let { srcUc -> dst.underlineColors = srcUc.copyOf() }
         dst.wrapped = wrapped
     }
 
@@ -125,6 +174,7 @@ class VtRow(cols: Int) {
         for (i in 0..lastNonSpace) {
             if ((attrs[i] and CellAttr.WIDE_CONT) != 0) continue
             val cp = codepoints[i]
+            if (cp == VtKittyDiacritics.PLACEHOLDER_CP) continue
             if (cp in 0..0x10FFFF) sb.appendCodePoint(cp)
         }
         return sb.toString()
@@ -136,6 +186,7 @@ class VtRow(cols: Int) {
         for (i in 0 until cols) {
             if ((attrs[i] and CellAttr.WIDE_CONT) != 0) continue
             val cp = codepoints[i]
+            if (cp == VtKittyDiacritics.PLACEHOLDER_CP) continue
             if (cp in 0..0x10FFFF) sb.appendCodePoint(cp)
         }
         return sb.toString()

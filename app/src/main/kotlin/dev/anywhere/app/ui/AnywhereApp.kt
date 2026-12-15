@@ -292,6 +292,7 @@ fun AnywhereApp(repository: AnywhereRepository) {
                             onSendMouseWheel = { up, col, row -> repository.sendTerminalMouseWheel(up, col, row) },
                             onResize = { cols, rows -> repository.resizeActiveTerminal(cols, rows) },
                             onSetFitMode = { fit, cols, rows -> repository.setFitPhoneMode(fit, cols, rows) },
+                            onCellMetricsChanged = { cw, ch -> repository.updateTerminalCellMetrics(cw, ch) },
                             onFontSpChange = { sp -> repository.setTerminalFontSp(sp) },
                             onLoadMoreHistory = { repository.loadMoreTerminalHistory() },
                             onInterrupt = { repository.interruptActiveTerminal() },
